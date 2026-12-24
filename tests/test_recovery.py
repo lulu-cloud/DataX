@@ -1,0 +1,351 @@
+"""Crash real child processes and exercise real SQLite transactions in disposable stores."""
+
+import multiprocessing
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from functools import partial
+from threading import Barrier, Event
+
+import pytest
+
+from datax import _objects
+from datax.catalog import Dataset, Delivery
+from datax.storage import (
+    CommitUnknown,
+    Conflict,
+    IntegrityError,
+    SnapshotReader,
+    StorageError,
+    Store,
+)
+
+NOW = datetime(2025, 1, 1, tzinfo=UTC)
+DATASET = Dataset("test", "item", 1, "units", "test-only", True)
+OLD = [
+    Delivery("source", f"old-{i}", str(i), "k", 1, f"a{i}", NOW, f"old-{i}".encode())
+    for i in range(2)
+]
+NEW = [
+    Delivery("source", f"new-{i}", str(i), "k", 2, f"b{i}", NOW, f"new-{i}".encode())
+    for i in range(2)
+]
+
+
+def _writer(root):
+    return Store(root, clock=lambda: NOW)
+
+
+def _reader(root):
+    return SnapshotReader(
+        root, authorize=lambda dataset, raw: dataset.access_scope == "test-only"
+    )
+
+
+def _crash(root, parent, stage):
+    store = _writer(root)
+    if stage == "partial_file":
+        create = _objects.NamedTemporaryFile
+
+        def interrupted_file(**kwargs):
+            temp = create(**kwargs)
+            write = temp.write
+
+            def partial_write(raw):
+                write(raw[:2])
+                temp.flush()
+                os.fsync(temp.fileno())
+                os._exit(73)
+
+            temp.write = partial_write
+            return temp
+
+        _objects.NamedTemporaryFile = interrupted_file
+    else:
+
+        class Interrupted(sqlite3.Connection):
+            def commit(self):
+                if stage == "lost_receipt":
+                    super().commit()
+                os._exit(73)
+
+        sqlite3.connect = partial(sqlite3.connect, factory=Interrupted)
+    store.publish(DATASET, "next", NEW, expected=parent)
+
+
+@pytest.mark.parametrize("stage", ["partial_file", "before_commit", "lost_receipt"])
+def test_process_death_recovery(tmp_path, stage):
+    first = _writer(tmp_path).publish(DATASET, "first", OLD, expected=None)
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash, args=(tmp_path, first.reference, stage)
+    )
+    process.start()
+    try:
+        process.join(timeout=15)
+        assert process.exitcode == 73
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        process.close()
+
+    store = _writer(tmp_path)
+    reader = _reader(tmp_path)
+    recovered = store.receipt("test", "next")
+    audit = store.audit()
+    assert not audit.corrupt and not audit.missing
+    assert reader.read("test", reference=first.reference).batch_id == "first"
+    if stage == "lost_receipt":
+        assert not audit.orphans
+        assert reader.latest("test").reference == recovered.reference
+    else:
+        assert recovered is None
+        assert reader.latest("test").reference == first.reference
+        if stage == "partial_file":
+            assert len(audit.orphans) == 1 and audit.orphans[0].startswith(".stage-")
+            assert (store.objects / audit.orphans[0]).read_bytes() == NEW[0].raw[:2]
+        else:
+            assert set(audit.orphans) == {_objects.digest(item.raw) for item in NEW}
+        for name in audit.orphans:
+            with pytest.raises(LookupError):
+                reader.read("test", reference=name)
+
+    retried = store.publish(DATASET, "next", NEW, expected=first.reference)
+    if recovered:
+        assert retried == recovered
+    latest = reader.latest("test", include_raw=True)
+    assert latest.reference == retried.reference
+    assert [(f.revision, f.raw) for f in latest.facts] == [(2, item.raw) for item in NEW]
+    if stage != "partial_file":
+        assert not store.audit().orphans
+
+
+def test_deferred_foreign_key_fails_at_commit_and_releases_transaction(tmp_path):
+    store = _writer(tmp_path)
+    first = store.publish(DATASET, "first", OLD, expected=None)
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        db.executescript("""
+            CREATE TABLE probe (
+                ref TEXT REFERENCES snapshots(reference) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_commit AFTER INSERT ON observations
+            WHEN NEW.batch_id = 'reject' BEGIN
+                INSERT INTO probe VALUES ('missing');
+            END;
+        """)
+    with pytest.raises(StorageError, match="commit rejected") as error:
+        store.publish(DATASET, "reject", NEW, expected=first.reference)
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+    assert store.receipt("test", "reject") is None
+    assert _reader(tmp_path).latest("test").reference == first.reference
+    assert set(store.audit().orphans) == {_objects.digest(item.raw) for item in NEW}
+    assert store.publish(DATASET, "retry", NEW, expected=first.reference).revisions == 2
+    assert not store.audit().orphans
+
+
+def test_lost_commit_ack_is_typed_and_repeatable(tmp_path, monkeypatch):
+    store = _writer(tmp_path)
+
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            raise sqlite3.OperationalError("lost commit acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=LostAck))
+        with pytest.raises(CommitUnknown):
+            store.publish(DATASET, "first", OLD, expected=None)
+    recovered = _writer(tmp_path).receipt("test", "first")
+    assert store.publish(DATASET, "first", OLD, expected=None) == recovered
+    assert _reader(tmp_path).latest("test").reference == recovered.reference
+
+
+def test_readers_see_only_complete_commits(tmp_path, monkeypatch):
+    store = _writer(tmp_path)
+    reader = _reader(tmp_path)
+    first = store.publish(DATASET, "first", OLD, expected=None)
+    before = reader.latest("test", include_raw=True)
+    entered, proceed = Event(), Event()
+
+    class Paused(sqlite3.Connection):
+        def commit(self):
+            entered.set()
+            assert proceed.wait(10)
+            super().commit()
+
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=Paused))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        update = pool.submit(store.publish, DATASET, "next", NEW, expected=first.reference)
+        try:
+            assert entered.wait(10)
+            reads = [pool.submit(reader.latest, "test", include_raw=True) for _ in range(3)]
+            assert all(read.result(timeout=10) == before for read in reads)
+            assert store.receipt("test", "next") is None
+        finally:
+            proceed.set()
+        committed = update.result(timeout=10)
+    after = reader.latest("test", include_raw=True)
+    assert after.reference == committed.reference
+    assert [f.raw for f in after.facts] == [item.raw for item in NEW]
+
+
+def test_reader_never_combines_two_manifests_when_writer_commits_mid_read(
+    tmp_path, monkeypatch
+):
+    store = _writer(tmp_path)
+    reader = _reader(tmp_path)
+    first = store.publish(DATASET, "first", OLD, expected=None)
+    before = reader.latest("test", include_raw=True)
+    verify = _objects.verified
+
+    def publish_during_read(directory, name):
+        monkeypatch.setattr(_objects, "verified", verify)
+        store.publish(DATASET, "next", NEW, expected=first.reference)
+        return verify(directory, name)
+
+    monkeypatch.setattr(_objects, "verified", publish_during_read)
+    assert reader.latest("test", include_raw=True) == before
+    assert reader.latest("test").batch_id == "next"
+
+
+def test_two_independent_writers_cannot_both_advance(tmp_path):
+    first = _writer(tmp_path).publish(DATASET, "first", OLD, expected=None)
+    barrier = Barrier(2)
+
+    def compete(batch):
+        store = _writer(tmp_path)
+        deliveries = [replace(d, value=batch) for d in NEW]
+        barrier.wait(timeout=10)
+        try:
+            return store.publish(DATASET, batch, deliveries, expected=first.reference)
+        except Conflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(compete, ("left", "right")))
+    assert results.count(None) == 1
+    winner = next(result for result in results if result)
+    current = _reader(tmp_path).latest("test")
+    assert current.previous == first.reference and current.reference == winner.reference
+    assert [fact.value for fact in current.facts] == [winner.batch_id] * 2
+    assert not _writer(tmp_path).audit().orphans
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_no_repair_or_partial_result_for_damaged_publications(tmp_path, damage):
+    store = _writer(tmp_path)
+    reader = _reader(tmp_path)
+    first = store.publish(DATASET, "first", OLD, expected=None)
+    second = store.publish(DATASET, "second", NEW, expected=first.reference)
+    name = _objects.digest(NEW[-1].raw)
+    target = store.objects / name
+    if damage == "missing":
+        target.unlink()
+        assert store.audit().missing == (name,)
+    else:
+        target.write_bytes(b"damaged")
+        assert store.audit().corrupt == (name,)
+    with pytest.raises(IntegrityError, match=damage):
+        reader.read("test", reference=second.reference)
+    with pytest.raises(IntegrityError, match=damage):
+        reader.latest("test")
+    assert reader.read("test", reference=first.reference).batch_id == "first"
+    next_item = replace(NEW[0], delivery_id="fresh", value="C", sequence=3)
+    for delivered in ([next_item], NEW):
+        with pytest.raises(IntegrityError, match=damage):
+            store.publish(DATASET, "failed", delivered, expected=second.reference)
+    assert store.receipt("test", "failed") is None
+
+
+def test_manifest_integrity_and_missing_catalog_fail_closed(tmp_path):
+    store = _writer(tmp_path)
+    first = store.publish(DATASET, "first", OLD, expected=None)
+    catalog = tmp_path / "catalog.sqlite3"
+    with closing(sqlite3.connect(catalog)) as db:
+        db.execute("UPDATE snapshots SET manifest = '{}'")
+        db.commit()
+    with pytest.raises(IntegrityError, match="manifest"):
+        _reader(tmp_path).read("test", reference=first.reference)
+    with pytest.raises(IntegrityError, match="manifest"):
+        store.publish(DATASET, "next", NEW, expected=first.reference)
+    catalog.rename(tmp_path / "moved.sqlite3")
+    with pytest.raises(StorageError):
+        store.publish(DATASET, "next", NEW, expected=first.reference)
+    with pytest.raises(StorageError, match="catalog missing"):
+        _writer(tmp_path)
+    assert not catalog.exists()
+
+
+@pytest.mark.parametrize("damage", ["truncated", "other_database", "missing_table"])
+def test_never_reinitialize_an_unrecognized_or_incomplete_catalog(tmp_path, damage):
+    store = _writer(tmp_path)
+    store.publish(DATASET, "first", OLD, expected=None)
+    catalog = tmp_path / "catalog.sqlite3"
+    if damage == "truncated":
+        catalog.write_bytes(b"")
+    elif damage == "other_database":
+        catalog.rename(tmp_path / "saved.sqlite3")
+        with closing(sqlite3.connect(catalog)) as db:
+            db.execute("CREATE TABLE unrelated (n INTEGER)")
+    else:
+        with closing(sqlite3.connect(catalog)) as db:
+            db.execute("DROP TABLE snapshots")
+    original = catalog.read_bytes()
+    with pytest.raises(StorageError):
+        _writer(tmp_path)
+    with pytest.raises(StorageError):
+        store.publish(DATASET, "second", NEW, expected=None)
+    assert catalog.read_bytes() == original
+
+
+def test_unpublished_first_batch_leaves_recoverable_archive(tmp_path, monkeypatch):
+    store = _writer(tmp_path)
+    with monkeypatch.context() as patch:
+
+        def interrupted(_directory):
+            raise OSError("simulated directory sync failure")
+
+        patch.setattr(_objects, "sync_directory", interrupted)
+        with pytest.raises(OSError, match="sync failure"):
+            store.publish(DATASET, "first", OLD, expected=None)
+    reopened = _writer(tmp_path)
+    assert reopened.receipt("test", "first") is None
+    assert len(reopened.audit().orphans) == 2
+    with pytest.raises(LookupError):
+        _reader(tmp_path).latest("test")
+    assert reopened.publish(DATASET, "first", OLD, expected=None).revisions == 2
+    assert not reopened.audit().orphans
+
+
+def test_handles_closed_after_write_failure_read_failure_and_success(tmp_path, monkeypatch):
+    open_handles = set()
+
+    class Tracked(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            open_handles.add(self)
+
+        def close(self):
+            super().close()
+            open_handles.remove(self)
+
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=Tracked))
+    store = _writer(tmp_path)
+    with monkeypatch.context() as patch:
+
+        def no_space(_fd):
+            raise OSError("disk full")
+
+        patch.setattr(_objects.os, "fsync", no_space)
+        with pytest.raises(OSError, match="disk full"):
+            store.publish(DATASET, "first", OLD, expected=None)
+    assert not open_handles and not list(store.objects.iterdir())
+    reader = _reader(tmp_path)
+    with pytest.raises(LookupError):
+        reader.latest("test")
+    assert not open_handles
+    store.publish(DATASET, "first", OLD, expected=None)
+    assert reader.latest("test").batch_id == "first"
+    assert not open_handles

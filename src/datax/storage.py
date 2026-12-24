@@ -1,0 +1,443 @@
+"""Local, single-writer publication. Readers never initialize a store or repair files."""
+
+import json
+import sqlite3
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+from . import _objects
+from ._objects import IntegrityError, digest
+from .catalog import Dataset, Delivery, Fact, Receipt, Snapshot, require_ids, timestamp
+
+
+class StorageError(Exception):
+    """Storage or catalog I/O failed."""
+
+
+class CommitUnknown(StorageError):
+    """Check the original batch receipt before retrying the same request."""
+
+
+class Conflict(Exception):
+    """A stale parent, incompatible definition or reused batch ID requires review."""
+
+
+class _Quarantine(Exception):
+    """An unresolved delivery prevents publishing the whole batch."""
+
+
+_APPLICATION_ID = 0x44545831  # DTX1
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS definitions (
+        dataset_id TEXT, version INTEGER, body TEXT NOT NULL,
+        PRIMARY KEY (dataset_id, version))""",
+    """CREATE TABLE IF NOT EXISTS snapshots (
+        position INTEGER PRIMARY KEY, dataset_id TEXT NOT NULL,
+        reference TEXT UNIQUE NOT NULL, manifest TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS head ON snapshots(dataset_id, position)",
+    """CREATE TABLE IF NOT EXISTS batches (
+        dataset_id TEXT, batch_id TEXT, version INTEGER, request TEXT NOT NULL,
+        reference TEXT REFERENCES snapshots(reference), revisions INTEGER NOT NULL,
+        quarantine TEXT, PRIMARY KEY (dataset_id, batch_id),
+        FOREIGN KEY (dataset_id, version) REFERENCES definitions(dataset_id, version))""",
+    """CREATE TABLE IF NOT EXISTS observations (
+        id INTEGER PRIMARY KEY, dataset_id TEXT, batch_id TEXT,
+        source TEXT, delivery_id TEXT, entity_id TEXT, fact_key TEXT, sequence INTEGER,
+        raw_digest TEXT, payload TEXT NOT NULL, revision INTEGER,
+        FOREIGN KEY (dataset_id, batch_id) REFERENCES batches(dataset_id, batch_id))""",
+    """CREATE INDEX IF NOT EXISTS identity
+        ON observations(dataset_id, source, delivery_id)""",
+    """CREATE INDEX IF NOT EXISTS ordering
+        ON observations(dataset_id, source, entity_id, fact_key, sequence)""",
+    "CREATE INDEX IF NOT EXISTS objects ON observations(raw_digest)",
+)
+
+
+def _check_catalog(db: sqlite3.Connection, root: Path, initialize: bool) -> None:
+    tag = db.execute("PRAGMA application_id").fetchone()[0]
+    if tag == _APPLICATION_ID:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not {"definitions", "snapshots", "batches", "observations"} <= tables:
+            raise StorageError("incomplete catalog")
+        return
+    if (
+        not initialize
+        or tag != 0
+        or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        or any((root / "objects").iterdir())
+    ):
+        raise StorageError("unrecognized or damaged catalog")
+    db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+    for statement in _SCHEMA:
+        db.execute(statement)
+
+
+@contextmanager
+def _database(
+    root: Path, *, write: bool = False, initialize: bool = False
+) -> Iterator[sqlite3.Connection]:
+    uri = (root / "catalog.sqlite3").absolute().as_uri()
+    try:
+        mode = "rwc" if initialize else "rw" if write else "ro"
+        with closing(
+            sqlite3.connect(f"{uri}?mode={mode}", uri=True, isolation_level=None)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            if write:
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("PRAGMA synchronous = FULL")
+                db.execute("BEGIN IMMEDIATE")
+            else:
+                db.execute("PRAGMA query_only = ON")
+                db.execute("BEGIN")
+            _check_catalog(db, root, initialize)
+            yield db
+            if write:
+                try:
+                    db.commit()
+                except sqlite3.Error as exc:
+                    if db.in_transaction:
+                        raise StorageError("commit rejected, rolling back") from exc
+                    raise CommitUnknown("check batch receipt after commit failure") from exc
+            # Closing rolls back any remaining transaction, including interrupted writes.
+    except sqlite3.Error as exc:
+        raise StorageError("catalog access failed") from exc
+
+
+def _encode(data: object) -> str:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _record(item: Delivery) -> dict:
+    fields = asdict(item)
+    fields["raw_digest"] = digest(fields.pop("raw"))
+    fields["available_at"] = timestamp(item.available_at)
+    return fields
+
+
+def _manifest(
+    db: sqlite3.Connection, dataset_id: str, reference: str | None = None
+) -> tuple[str | None, dict]:
+    query = "SELECT reference, manifest FROM snapshots WHERE dataset_id = ?"
+    if reference is None:
+        row = db.execute(query + " ORDER BY position DESC LIMIT 1", (dataset_id,)).fetchone()
+        if not row:
+            return None, {}
+    else:
+        row = db.execute(query + " AND reference = ?", (dataset_id, reference)).fetchone()
+        if not row:
+            raise LookupError("unknown snapshot")
+    if digest(row["manifest"].encode()) != row["reference"]:
+        raise IntegrityError("corrupt manifest")
+    body = json.loads(row["manifest"])
+    if body["definition"]["dataset_id"] != dataset_id:
+        raise IntegrityError("wrong dataset")
+    return row["reference"], body
+
+
+def _register(db: sqlite3.Connection, dataset: Dataset, previous: dict) -> None:
+    if previous and dataset.version < previous["definition"]["version"]:
+        raise Conflict("definition version cannot move backwards")
+    for row in db.execute(
+        "SELECT version, body FROM definitions WHERE dataset_id = ?", (dataset.dataset_id,)
+    ):
+        if json.loads(row["body"])["grain"] != dataset.grain:
+            raise Conflict("dataset grain cannot change")
+        if row["version"] == dataset.version:
+            if row["body"] != _encode(asdict(dataset)):
+                raise Conflict("definition is immutable")
+            return
+    db.execute(
+        "INSERT INTO definitions VALUES (?, ?, ?)",
+        (dataset.dataset_id, dataset.version, _encode(asdict(dataset))),
+    )
+
+
+def _key(item: dict) -> tuple[str, str, str]:
+    return item["source"], item["entity_id"], item["key"]
+
+
+def _is_retry(
+    db: sqlite3.Connection, identity: tuple[str, str, str], payload: str, version: int
+) -> bool:
+    history = db.execute(
+        """SELECT o.payload, b.version, b.quarantine FROM observations o
+           JOIN batches b USING (dataset_id, batch_id)
+           WHERE dataset_id = ? AND source = ? AND delivery_id = ?""",
+        identity,
+    ).fetchall()
+    accepted = [row for row in history if row["quarantine"] is None]
+    # An accepted identity is fixed. Otherwise neither side of a dispute wins by order.
+    if any(
+        row["payload"] != payload or row["version"] != version for row in accepted or history
+    ):
+        raise _Quarantine("delivery_conflict")
+    return bool(accepted)
+
+
+def _merge(
+    db: sqlite3.Connection, dataset: Dataset, previous: dict, records: list[dict]
+) -> tuple[list[dict], list[int | None]]:
+    facts = {_key(f): f for f in previous.get("facts", [])}
+    # A new definition must never silently reinterpret carried-forward values.
+    remaining = set(facts) if previous.get("definition") != asdict(dataset) else set()
+    revisions: list[int | None] = [None] * len(records)
+    seen = {}
+    highest = {}
+    for index, item in enumerate(records):
+        identity = (dataset.dataset_id, item["source"], item["delivery_id"])
+        payload = _encode(item)
+        if identity in seen:
+            if seen[identity] != payload:
+                raise _Quarantine("delivery_conflict")
+            continue
+        seen[identity] = payload
+        if _is_retry(db, identity, payload, dataset.version):
+            continue
+
+        key = _key(item)
+        sequence = item["sequence"]
+        if sequence is None:
+            raise _Quarantine("untrusted_sequence")
+        if key not in highest:
+            # Include higher source orders that confirmed an unchanged value.
+            highest[key] = db.execute(
+                """SELECT MAX(sequence) FROM observations
+                   JOIN batches USING (dataset_id, batch_id)
+                   WHERE dataset_id = ? AND source = ? AND entity_id = ? AND fact_key = ?
+                   AND quarantine IS NULL""",
+                (dataset.dataset_id, *key),
+            ).fetchone()[0]
+        old = facts.get(key)
+        same = old is not None and key not in remaining and item["value"] == old["value"]
+        if highest[key] is not None:
+            if sequence < highest[key]:
+                raise _Quarantine("out_of_order")
+            if sequence == highest[key] and not same:
+                raise _Quarantine("sequence_conflict")
+        if sequence != highest[key]:
+            prior = db.execute(
+                """SELECT payload, version FROM observations
+                   JOIN batches USING (dataset_id, batch_id)
+                   WHERE dataset_id = ? AND source = ? AND entity_id = ?
+                   AND fact_key = ? AND sequence = ?""",
+                (dataset.dataset_id, *key, sequence),
+            )
+            if any(
+                row["version"] != dataset.version
+                or json.loads(row["payload"])["value"] != item["value"]
+                for row in prior
+            ):
+                raise _Quarantine("sequence_conflict")
+        highest[key] = sequence
+        if not same:
+            revision = old["revision"] + 1 if old else 1
+            revisions[index] = revision
+            facts[key] = dict(item, revision=revision)
+            remaining.discard(key)
+    if remaining:
+        raise Conflict("new definition requires a complete replacement")
+    return [facts[key] for key in sorted(facts)], revisions
+
+
+def _receipt(row: sqlite3.Row) -> Receipt:
+    return Receipt(
+        row["dataset_id"],
+        row["batch_id"],
+        row["reference"],
+        row["revisions"],
+        row["quarantine"],
+    )
+
+
+def _batch(db: sqlite3.Connection, dataset_id: str, batch_id: str) -> sqlite3.Row | None:
+    return db.execute(
+        "SELECT * FROM batches WHERE dataset_id = ? AND batch_id = ?", (dataset_id, batch_id)
+    ).fetchone()
+
+
+class Store:
+    """Administrative writer. The clock supplies a trusted, aware publication time."""
+
+    def __init__(self, root: Path, *, clock: Callable[[], datetime]) -> None:
+        self.root = root
+        self.clock = clock
+        self.objects = root / "objects"
+        self.objects.mkdir(parents=True, exist_ok=True)
+        if not (root / "catalog.sqlite3").exists() and any(self.objects.iterdir()):
+            raise StorageError("catalog missing for existing objects")
+        with _database(root, write=True, initialize=True) as db:
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise StorageError("broken catalog references")
+        _objects.sync_directory(root)
+
+    def receipt(self, dataset_id: str, batch_id: str) -> Receipt | None:
+        with _database(self.root) as db:
+            row = _batch(db, dataset_id, batch_id)
+            return _receipt(row) if row else None
+
+    def audit(self) -> _objects.Audit:
+        # Exclude a concurrent archive step from this point-in-time admin report.
+        with _database(self.root, write=True) as db:
+            rows = db.execute("SELECT DISTINCT raw_digest FROM observations")
+            return _objects.audit(self.objects, {row[0] for row in rows})
+
+    def _archive(
+        self, db: sqlite3.Connection, incoming: dict[str, bytes], facts: list[dict]
+    ) -> None:
+        for raw_digest, raw in incoming.items():
+            if db.execute(
+                "SELECT 1 FROM observations WHERE raw_digest = ? LIMIT 1", (raw_digest,)
+            ).fetchone():
+                # A missing historical object is damage, not a cache miss.
+                _objects.verified(self.objects, raw_digest)
+            else:
+                _objects.archive(self.objects, raw_digest, raw)
+        _objects.sync_directory(self.objects)
+        for raw_digest in {f["raw_digest"] for f in facts}:
+            _objects.verified(self.objects, raw_digest)
+
+    def publish(
+        self,
+        dataset: Dataset,
+        batch_id: str,
+        deliveries: Sequence[Delivery],
+        *,
+        expected: str | None,
+    ) -> Receipt:
+        require_ids(batch_id)
+        if not dataset.archive_allowed:
+            raise PermissionError("raw archive not authorized")
+        items = tuple(deliveries)
+        if not items:
+            raise ValueError("empty batch")
+        records = [_record(item) for item in items]
+        request = digest(_encode([asdict(dataset), records]).encode())
+        name = dataset.dataset_id
+        with _database(self.root, write=True) as db:
+            existing = _batch(db, name, batch_id)
+            if existing:
+                if existing["request"] != request:
+                    raise Conflict("batch ID reused for different input")
+                return _receipt(existing)
+
+            current, previous = _manifest(db, name)
+            if current != expected:
+                raise Conflict("stale expected snapshot")
+            _register(db, dataset, previous)
+            quarantine = None
+            try:
+                facts, revisions = _merge(db, dataset, previous, records)
+            except _Quarantine as exc:
+                quarantine = str(exc)
+                facts, revisions = [], [None] * len(records)
+
+            incoming = {r["raw_digest"]: d.raw for r, d in zip(records, items, strict=True)}
+            self._archive(db, incoming, facts)
+            now = timestamp(self.clock())
+            if previous and now < previous["published_at"]:
+                raise ValueError("publication clock moved backwards")
+            if any(item["available_at"] > now for item in records):
+                raise ValueError("data not yet available")
+
+            count = sum(revision is not None for revision in revisions)
+            reference = None if quarantine else current
+            if count:
+                manifest = _encode(
+                    {
+                        "definition": asdict(dataset),
+                        "batch_id": batch_id,
+                        "previous": current,
+                        "published_at": now,
+                        "facts": facts,
+                    }
+                )
+                reference = digest(manifest.encode())
+                db.execute(
+                    "INSERT INTO snapshots(dataset_id, reference, manifest) VALUES (?, ?, ?)",
+                    (name, reference, manifest),
+                )
+            db.execute(
+                "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (name, batch_id, dataset.version, request, reference, count, quarantine),
+            )
+            db.executemany(
+                """INSERT INTO observations
+                (dataset_id, batch_id, source, delivery_id, entity_id, fact_key,
+                 sequence, raw_digest, payload, revision)
+                 VALUES (:dataset_id, :batch_id, :source, :delivery_id, :entity_id, :key,
+                         :sequence, :raw_digest, :payload, :revision)""",
+                (
+                    dict(
+                        record,
+                        dataset_id=name,
+                        batch_id=batch_id,
+                        payload=_encode(record),
+                        revision=revision,
+                    )
+                    for record, revision in zip(records, revisions, strict=True)
+                ),
+            )
+            return Receipt(name, batch_id, reference, count, quarantine)
+
+
+class SnapshotReader:
+    """Reads one committed manifest. The trusted host checks current scope on every call."""
+
+    def __init__(self, root: Path, *, authorize: Callable[[Dataset, bool], bool]) -> None:
+        self.root = root
+        self.authorize = authorize
+
+    def latest(self, dataset_id: str, *, include_raw: bool = False) -> Snapshot:
+        return self._read(dataset_id, None, None, include_raw)
+
+    def read(
+        self,
+        dataset_id: str,
+        *,
+        reference: str,
+        as_of: datetime | None = None,
+        include_raw: bool = False,
+    ) -> Snapshot:
+        require_ids(reference)
+        return self._read(dataset_id, reference, as_of, include_raw)
+
+    def _read(
+        self, dataset_id: str, reference: str | None, as_of: datetime | None, include_raw: bool
+    ) -> Snapshot:
+        require_ids(dataset_id)
+        if type(include_raw) is not bool:
+            raise ValueError("include_raw must be a boolean")
+        with _database(self.root) as db:
+            selected, body = _manifest(db, dataset_id, reference)
+            if selected is None:
+                raise LookupError("no published snapshot")
+        definition = Dataset(**body["definition"])
+        if self.authorize(definition, False) is not True:
+            raise PermissionError("fact access denied")
+        if include_raw and self.authorize(definition, True) is not True:
+            raise PermissionError("raw access denied")
+        if as_of is not None and timestamp(as_of) < body["published_at"]:
+            raise ValueError("snapshot published after cutoff")
+        facts = []
+        objects = {}
+        for item in body["facts"]:
+            if item["available_at"] > body["published_at"]:
+                raise IntegrityError("fact unavailable at publication")
+            name = item["raw_digest"]
+            if name not in objects:
+                raw = _objects.verified(self.root / "objects", name)
+                objects[name] = raw if include_raw else None
+            item["available_at"] = datetime.fromisoformat(item["available_at"])
+            facts.append(Fact(**item, raw=objects[name]))
+        return Snapshot(
+            selected,
+            body["previous"],
+            definition,
+            body["batch_id"],
+            datetime.fromisoformat(body["published_at"]),
+            tuple(facts),
+        )

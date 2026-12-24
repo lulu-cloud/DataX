@@ -16,6 +16,14 @@ dev = [
 requires = ["uv_build==0.11.32"]
 build-backend = "uv_build"
 
+[tool.uv]
+# Rebuild a local non-editable wheel when the package changes at the same version.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "README.md" },
+    { file = "src/datax/**/*.py" },
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-config --strict-markers"
