@@ -1,6 +1,14 @@
 # DataX 当前进度 · 2026-12-25
 
-**当前授权止于 Phase 1。Phase 2 未启动。** 提交、CI、独立 Review 及下一阶段授权分别确认。[首轮独立 Review](reviews/phase-01.md) 对 `926f718d96a00f3b099c95b8fceb41abebc335a2` 的结论为 CHANGES_REQUESTED。第一次复审 `c0057a7d3c38227017b3454fb6d5a905ddbcc46d` 确认原四项直接复测通过，因新增 P1-03、P2-03 仍为 CHANGES_REQUESTED。后续修复须按新 SHA 复审。
+**Phase 1 实现已通过独立复审，等待负责人验收。Phase 2 未启动。** [三轮评审记录](reviews/phase-01.md)保留各自结论及范围。
+
+|提交|独立评审|
+|---|---|
+|`926f718d96a00f3b099c95b8fceb41abebc335a2`|CHANGES_REQUESTED，首轮四项|
+|`c0057a7d3c38227017b3454fb6d5a905ddbcc46d`|CHANGES_REQUESTED，首轮四项复测通过，新增 P1-03、P2-03|
+|`3fef9d8f285c339f6408567fa50ce15ebbffce44`|PASS，六项关闭，无阻断。[CI 67 项通过](https://github.com/lulu-cloud/DataX/actions/runs/51632931524)|
+
+PASS 仅覆盖表中对应实现提交。归档与后续提交单独核验。
 
 ## 已决定
 
@@ -22,4 +30,4 @@
 
 - 尚未验证真实授权和留存、完整撤权、生产规模和掉电耐久性。首次接入前需明确来源许可、撤回要求与资源上限。Parquet、DuckDB 未引入。
 - 尚未验证严格历史自动选择、独立事后重算、指标、变更清单或真实消费方。Phase 2 计划提供独立合成契约样例，Phase 8 保留正式联调验收。
-- 请独立 Reviewer 按提交 SHA 核对跨介质一致性、同值更高顺序与冲突重投、无回执恢复、只读访问和阶段边界。通过后等待负责人验收和明确授权。
+- 当前验证限受信宿主、本地合成数据与 SQLite 回滚日志。后续阶段须经负责人明确授权。
