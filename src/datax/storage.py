@@ -2,11 +2,14 @@
 
 import json
 import sqlite3
+import stat
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 
 from . import _objects
 from ._objects import IntegrityError, digest
@@ -29,7 +32,9 @@ class _Quarantine(Exception):
     """An unresolved delivery prevents publishing the whole batch."""
 
 
-_APPLICATION_ID = 0x44545831  # DTX1
+_APPLICATION_ID = 0x44545832  # DTX2
+_active: Counter[tuple[int, int]] = Counter()
+_header_lock = Lock()
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS definitions (
         dataset_id TEXT, version INTEGER, body TEXT NOT NULL,
@@ -41,7 +46,8 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS batches (
         dataset_id TEXT, batch_id TEXT, version INTEGER, request TEXT NOT NULL,
         reference TEXT REFERENCES snapshots(reference), revisions INTEGER NOT NULL,
-        quarantine TEXT, PRIMARY KEY (dataset_id, batch_id),
+        quarantine TEXT, recorded_at TEXT NOT NULL, observation_count INTEGER NOT NULL,
+        PRIMARY KEY (dataset_id, batch_id),
         FOREIGN KEY (dataset_id, version) REFERENCES definitions(dataset_id, version))""",
     """CREATE TABLE IF NOT EXISTS observations (
         id INTEGER PRIMARY KEY, dataset_id TEXT, batch_id TEXT,
@@ -53,11 +59,46 @@ _SCHEMA = (
     """CREATE INDEX IF NOT EXISTS ordering
         ON observations(dataset_id, source, entity_id, fact_key, sequence)""",
     "CREATE INDEX IF NOT EXISTS objects ON observations(raw_digest)",
+    "CREATE INDEX IF NOT EXISTS batch ON observations(dataset_id, batch_id)",
 )
+
+
+@contextmanager
+def _rollback_only(path: Path) -> Iterator[None]:
+    # Even a read-only SQLite connection can create WAL sidecars. Check bytes 18/19
+    # before connecting. Closing a separate fd can drop this process's POSIX locks,
+    # so overlapping users of the same catalog share the first check.
+    try:
+        directory = path.parent.stat()
+    except OSError as exc:
+        raise StorageError("catalog directory unavailable") from exc
+    key = directory.st_dev, directory.st_ino
+    with _header_lock:
+        if not _active[key]:
+            try:
+                metadata = path.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise StorageError("catalog requires a private regular file")
+                with path.open("rb") as stream:
+                    header = stream.read(20)
+            except FileNotFoundError:
+                header = b""
+            if header and header[18:20] != b"\x01\x01":
+                raise StorageError("WAL or unsupported SQLite header")
+        _active[key] += 1
+    try:
+        yield
+    finally:
+        with _header_lock:
+            _active[key] -= 1
+            if not _active[key]:
+                del _active[key]
 
 
 def _check_catalog(db: sqlite3.Connection, root: Path, initialize: bool) -> None:
     tag = db.execute("PRAGMA application_id").fetchone()[0]
+    if tag == 0x44545831:
+        raise StorageError("unsupported DTX1 catalog")
     if tag == _APPLICATION_ID:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if not {"definitions", "snapshots", "batches", "observations"} <= tables:
@@ -67,7 +108,7 @@ def _check_catalog(db: sqlite3.Connection, root: Path, initialize: bool) -> None
         not initialize
         or tag != 0
         or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
-        or any((root / "objects").iterdir())
+        or ((root / "objects").is_dir() and any((root / "objects").iterdir()))
     ):
         raise StorageError("unrecognized or damaged catalog")
     db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
@@ -79,12 +120,15 @@ def _check_catalog(db: sqlite3.Connection, root: Path, initialize: bool) -> None
 def _database(
     root: Path, *, write: bool = False, initialize: bool = False
 ) -> Iterator[sqlite3.Connection]:
-    uri = (root / "catalog.sqlite3").absolute().as_uri()
+    path = root / "catalog.sqlite3"
     try:
         mode = "rwc" if initialize else "rw" if write else "ro"
-        with closing(
-            sqlite3.connect(f"{uri}?mode={mode}", uri=True, isolation_level=None)
-        ) as db:
+        with (
+            _rollback_only(path),
+            closing(
+                sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None)
+            ) as db,
+        ):
             db.row_factory = sqlite3.Row
             if write:
                 db.execute("PRAGMA foreign_keys = ON")
@@ -94,6 +138,16 @@ def _database(
                 db.execute("PRAGMA query_only = ON")
                 db.execute("BEGIN")
             _check_catalog(db, root, initialize)
+            if write:
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise StorageError("broken catalog references")
+                # Foreign keys cannot detect a missing child, even a same-value confirmation.
+                if db.execute(
+                    """SELECT 1 FROM batches b WHERE b.observation_count !=
+                        (SELECT count(*) FROM observations o
+                         WHERE o.dataset_id=b.dataset_id AND o.batch_id=b.batch_id) LIMIT 1"""
+                ).fetchone():
+                    raise StorageError("incomplete batch observations")
             yield db
             if write:
                 try:
@@ -263,16 +317,19 @@ class Store:
     """Administrative writer. The clock supplies a trusted, aware publication time."""
 
     def __init__(self, root: Path, *, clock: Callable[[], datetime]) -> None:
-        self.root = root
+        self.root = root.resolve()
         self.clock = clock
-        self.objects = root / "objects"
-        self.objects.mkdir(parents=True, exist_ok=True)
-        if not (root / "catalog.sqlite3").exists() and any(self.objects.iterdir()):
+        self.objects = self.root / "objects"
+        self.root.mkdir(parents=True, exist_ok=True)
+        if (
+            not (self.root / "catalog.sqlite3").exists()
+            and self.objects.is_dir()
+            and any(self.objects.iterdir())
+        ):
             raise StorageError("catalog missing for existing objects")
-        with _database(root, write=True, initialize=True) as db:
-            if db.execute("PRAGMA foreign_key_check").fetchone():
-                raise StorageError("broken catalog references")
-        _objects.sync_directory(root)
+        with _database(self.root, write=True, initialize=True):
+            self.objects.mkdir(exist_ok=True)
+        _objects.sync_directory(self.root)
 
     def receipt(self, dataset_id: str, batch_id: str) -> Receipt | None:
         with _database(self.root) as db:
@@ -309,11 +366,17 @@ class Store:
         expected: str | None,
     ) -> Receipt:
         require_ids(batch_id)
+        if expected is not None:
+            require_ids(expected)
+        if type(dataset) is not Dataset:
+            raise TypeError("expected an exact Dataset")
         if not dataset.archive_allowed:
             raise PermissionError("raw archive not authorized")
         items = tuple(deliveries)
         if not items:
             raise ValueError("empty batch")
+        if any(type(item) is not Delivery for item in items):
+            raise TypeError("expected exact Delivery instances")
         records = [_record(item) for item in items]
         request = digest(_encode([asdict(dataset), records]).encode())
         name = dataset.dataset_id
@@ -338,8 +401,11 @@ class Store:
             incoming = {r["raw_digest"]: d.raw for r, d in zip(records, items, strict=True)}
             self._archive(db, incoming, facts)
             now = timestamp(self.clock())
-            if previous and now < previous["published_at"]:
-                raise ValueError("publication clock moved backwards")
+            last = db.execute(
+                "SELECT MAX(recorded_at) FROM batches WHERE dataset_id = ?", (name,)
+            ).fetchone()[0]
+            if last is not None and now < last:
+                raise ValueError("batch clock moved backwards")
             if any(item["available_at"] > now for item in records):
                 raise ValueError("data not yet available")
 
@@ -361,8 +427,18 @@ class Store:
                     (name, reference, manifest),
                 )
             db.execute(
-                "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (name, batch_id, dataset.version, request, reference, count, quarantine),
+                "INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    name,
+                    batch_id,
+                    dataset.version,
+                    request,
+                    reference,
+                    count,
+                    quarantine,
+                    now,
+                    len(records),
+                ),
             )
             db.executemany(
                 """INSERT INTO observations
@@ -388,7 +464,7 @@ class SnapshotReader:
     """Reads one committed manifest. The trusted host checks current scope on every call."""
 
     def __init__(self, root: Path, *, authorize: Callable[[Dataset, bool], bool]) -> None:
-        self.root = root
+        self.root = root.resolve()
         self.authorize = authorize
 
     def latest(self, dataset_id: str, *, include_raw: bool = False) -> Snapshot:

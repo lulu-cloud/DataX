@@ -76,21 +76,33 @@ def _crash(root, parent, stage):
     store.publish(DATASET, "next", NEW, expected=parent)
 
 
-@pytest.mark.parametrize("stage", ["partial_file", "before_commit", "lost_receipt"])
-def test_process_death_recovery(tmp_path, stage):
-    first = _writer(tmp_path).publish(DATASET, "first", OLD, expected=None)
-    process = multiprocessing.get_context("spawn").Process(
-        target=_crash, args=(tmp_path, first.reference, stage)
-    )
+def _run_child(target, *args):
+    process = multiprocessing.get_context("spawn").Process(target=target, args=args)
     process.start()
     try:
         process.join(timeout=15)
-        assert process.exitcode == 73
+        return process.exitcode
     finally:
         if process.is_alive():
             process.terminate()
             process.join()
         process.close()
+
+
+def _probe_write_lock(root):
+    with closing(sqlite3.connect(root / "catalog.sqlite3", timeout=0.05)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                raise SystemExit(75) from None
+            raise
+
+
+@pytest.mark.parametrize("stage", ["partial_file", "before_commit", "lost_receipt"])
+def test_process_death_recovery(tmp_path, stage):
+    first = _writer(tmp_path).publish(DATASET, "first", OLD, expected=None)
+    assert _run_child(_crash, tmp_path, first.reference, stage) == 73
 
     store = _writer(tmp_path)
     reader = _reader(tmp_path)
@@ -163,8 +175,13 @@ def test_lost_commit_ack_is_typed_and_repeatable(tmp_path, monkeypatch):
 
 
 def test_readers_see_only_complete_commits(tmp_path, monkeypatch):
-    store = _writer(tmp_path)
-    reader = _reader(tmp_path)
+    root = tmp_path / "data"
+    store = _writer(root)
+    alias = tmp_path / "DATA"
+    if not alias.exists() or not alias.samefile(root):
+        alias = tmp_path / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+    reader = _reader(alias)
     first = store.publish(DATASET, "first", OLD, expected=None)
     before = reader.latest("test", include_raw=True)
     entered, proceed = Event(), Event()
@@ -183,9 +200,12 @@ def test_readers_see_only_complete_commits(tmp_path, monkeypatch):
             reads = [pool.submit(reader.latest, "test", include_raw=True) for _ in range(3)]
             assert all(read.result(timeout=10) == before for read in reads)
             assert store.receipt("test", "next") is None
+            # Opening and closing an unmanaged descriptor here would drop the writer lock.
+            assert _run_child(_probe_write_lock, root) == 75
         finally:
             proceed.set()
         committed = update.result(timeout=10)
+    assert _run_child(_probe_write_lock, root) == 0
     after = reader.latest("test", include_raw=True)
     assert after.reference == committed.reference
     assert [f.raw for f in after.facts] == [item.raw for item in NEW]
@@ -349,3 +369,96 @@ def test_handles_closed_after_write_failure_read_failure_and_success(tmp_path, m
     store.publish(DATASET, "first", OLD, expected=None)
     assert reader.latest("test").batch_id == "first"
     assert not open_handles
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_wal_rejected_without_creating_sidecars_or_changing_files(tmp_path, ours):
+    if ours:
+        writer = _writer(tmp_path)
+        first = writer.publish(DATASET, "first", OLD, expected=None)
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        if not ours:
+            db.execute("CREATE TABLE unrelated (n INTEGER)")
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+
+    def files():
+        return {
+            p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+            for p in [tmp_path, *tmp_path.rglob("*")]
+        }
+
+    before = files()
+    assert not any(p.name.endswith(("-wal", "-shm")) for p in before)
+    denied = SnapshotReader(tmp_path, authorize=lambda *_: False)
+    with pytest.raises(StorageError, match="WAL"):
+        denied.latest("test")
+    assert files() == before
+    with pytest.raises(StorageError, match="WAL"):
+        _writer(tmp_path)
+    assert files() == before
+    if ours:
+        with pytest.raises(StorageError, match="WAL"):
+            writer.publish(DATASET, "next", NEW, expected=first.reference)
+        assert files() == before
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_missing_observation_rejects_audit_and_publication(tmp_path, changed):
+    writer = _writer(tmp_path)
+    first = writer.publish(DATASET, "first", OLD, expected=None)
+    second = [
+        replace(new, sequence=4, value=new.value if changed else old.value)
+        for old, new in zip(OLD, NEW, strict=True)
+    ]
+    receipt = writer.publish(DATASET, "second", second, expected=first.reference)
+    assert receipt.revisions == (2 if changed else 0)
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        db.execute("DELETE FROM observations WHERE batch_id = 'second' AND entity_id = '0'")
+        db.commit()
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    stale = replace(NEW[0], sequence=3, delivery_id="stale", value="wrong", raw=b"stale")
+    before = set(writer.objects.iterdir())
+    with pytest.raises(StorageError, match="observations"):
+        _writer(tmp_path)
+    with pytest.raises(StorageError, match="observations"):
+        writer.audit()
+    with pytest.raises(StorageError, match="observations"):
+        writer.publish(DATASET, "stale", [stale], expected=receipt.reference)
+    assert set(writer.objects.iterdir()) == before
+
+
+def test_previous_catalog_format_is_not_silently_reinitialized(tmp_path):
+    store = _writer(tmp_path)
+    store.publish(DATASET, "first", OLD, expected=None)
+    catalog = tmp_path / "catalog.sqlite3"
+    with closing(sqlite3.connect(catalog)) as db:
+        db.execute("PRAGMA application_id = 0x44545831")
+    before = catalog.read_bytes()
+    with pytest.raises(StorageError, match="DTX1"):
+        _writer(tmp_path)
+    with pytest.raises(StorageError, match="DTX1"):
+        _reader(tmp_path).latest("test")
+    assert catalog.read_bytes() == before
+
+
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_catalog_cannot_be_shared_by_two_object_roots(tmp_path, link):
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    right.mkdir()
+    first = _writer(left).publish(DATASET, "first", OLD, expected=None)
+    original = left / "catalog.sqlite3"
+    before = original.read_bytes()
+    alias = right / "catalog.sqlite3"
+    if link == "symbolic":
+        alias.symlink_to(original)
+    else:
+        alias.hardlink_to(original)
+    with pytest.raises(StorageError, match="regular"):
+        _writer(right)
+    with pytest.raises(StorageError, match="regular"):
+        _reader(right).latest("test")
+    assert not (right / "objects").exists()
+    assert original.read_bytes() == before
+    alias.unlink()
+    assert _reader(left).latest("test").reference == first.reference

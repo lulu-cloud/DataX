@@ -21,7 +21,7 @@ uv run --locked pytest -q
 
 ## 发布和重读一个合成快照
 
-在 `uv run --locked python` 中运行。选择支持硬链接及目录同步的本地文件系统。写端使用独立目录，读端只获准查看合成事实。
+在 `uv run --locked python` 中运行。选择支持硬链接及目录同步的本地文件系统。写端使用新建的独立目录，读端只获准查看合成事实。当前 DTX2 试验格式仅支持 SQLite 回滚日志，拒绝 WAL 和早期 DTX1 目录，不自动迁移。
 
 ```python
 from datetime import UTC, datetime

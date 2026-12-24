@@ -3,8 +3,9 @@
 import socket
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -285,3 +286,105 @@ def test_reader_has_no_create_repair_or_network_path(tmp_path, monkeypatch):
     finally:
         for p, mode in files.items():
             p.chmod(mode)
+
+
+@pytest.mark.parametrize("extended", ["dataset", "delivery"])
+def test_extension_fields_are_rejected_before_any_write(store, reader, extended):
+    @dataclass(frozen=True)
+    class ExtraDataset(Dataset):
+        label: str = "synthetic"
+
+    @dataclass(frozen=True)
+    class ExtraDelivery(Delivery):
+        trace: str = "synthetic"
+
+    first = store.publish(DATASET, "first", [A], expected=None)
+    second = store.publish(DATASET, "second", [B], expected=first.reference)
+    old = reader.read("sample", reference=first.reference, include_raw=True)
+    head = reader.latest("sample", include_raw=True)
+    dataset = DATASET
+    third = replace(A, delivery_id="third", sequence=4, value="C", raw=b"raw-C")
+    if extended == "dataset":
+        dataset = ExtraDataset(**asdict(replace(DATASET, version=2)))
+    else:
+        third = ExtraDelivery(**asdict(third))
+
+    def files():
+        return {p: p.read_bytes() for p in store.root.rglob("*") if p.is_file()}
+
+    before = files()
+    extra = replace(A, delivery_id="extra", entity_id="extra", raw=b"extra")
+    with pytest.raises(TypeError):
+        store.publish(dataset, "third", [extra, third], expected=second.reference)
+    assert files() == before
+    assert store.receipt("sample", "third") is None
+    assert store.receipt("sample", "second") == second
+    assert reader.read("sample", reference=first.reference, include_raw=True) == old
+    assert reader.latest("sample", include_raw=True) == head
+
+
+def test_nonstandard_datetime_cannot_persist_unreadable_timestamp(store):
+    class Nonstandard(datetime):
+        def isoformat(self, *args, **kwargs):
+            return "invalid"
+
+    special = Nonstandard(2025, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="datetime"):
+        replace(A, available_at=special)
+    store.clock = lambda: special
+    with pytest.raises(ValueError, match="datetime"):
+        store.publish(DATASET, "first", [A], expected=None)
+    assert store.receipt("sample", "first") is None
+
+
+def test_parent_check_requires_plain_reference(store, reader):
+    class Nonstandard(str):
+        def __ne__(self, other):
+            return False
+
+    first = store.publish(DATASET, "first", [A], expected=None)
+    with pytest.raises(ValueError):
+        store.publish(DATASET, "second", [B], expected=Nonstandard("stale"))
+    assert store.receipt("sample", "second") is None
+    assert reader.latest("sample").reference == first.reference
+
+
+def test_relative_store_and_reader_stay_bound_to_original_directory(tmp_path, monkeypatch):
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    monkeypatch.chdir(left)
+    writer = Store(Path("data"), clock=lambda: PUBLISHED)
+    reader = SnapshotReader(Path("data"), authorize=lambda *_: True)
+    first = writer.publish(DATASET, "same", [A], expected=None)
+    monkeypatch.chdir(right)
+    other = Store(Path("data"), clock=lambda: PUBLISHED)
+    other_reader = SnapshotReader(Path("data"), authorize=lambda *_: True)
+    other_first = other.publish(DATASET, "same", [B], expected=None)
+    assert reader.latest("sample").reference == first.reference
+    assert writer.receipt("sample", "same") == first
+    assert (
+        reader.read("sample", reference=first.reference, include_raw=True).facts[0].raw == A.raw
+    )
+    writer.publish(DATASET, "next", [B], expected=first.reference)
+    assert reader.latest("sample").batch_id == "next"
+    assert other.receipt("sample", "next") is None
+    assert other_reader.latest("sample").reference == other_first.reference
+
+
+def test_confirmed_order_prevents_backdating_even_without_a_new_snapshot(store, reader):
+    first = store.publish(DATASET, "first", [A], expected=None)
+    later = PUBLISHED + timedelta(hours=2)
+    store.clock = lambda: later
+    same = replace(A, delivery_id="same", sequence=2, available_at=later)
+    confirmed = store.publish(DATASET, "confirm", [same], expected=first.reference)
+    assert confirmed.revisions == 0 and confirmed.reference == first.reference
+    reversed_clock = Store(store.root, clock=lambda: PUBLISHED + timedelta(hours=1))
+    with pytest.raises(ValueError, match="backwards"):
+        reversed_clock.publish(DATASET, "next", [B], expected=first.reference)
+    assert reader.latest("sample").reference == first.reference
+    assert store.receipt("sample", "next") is None
+    other = replace(DATASET, dataset_id="other")
+    assert reversed_clock.publish(other, "next", [B], expected=None).revisions == 1
+    assert store.publish(DATASET, "next", [B], expected=first.reference).revisions == 1

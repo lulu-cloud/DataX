@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 
 def timestamp(value: datetime) -> str:
-    if not isinstance(value, datetime) or value.utcoffset() is None:
+    if type(value) is not datetime or value.utcoffset() is None:
         raise ValueError("a timezone-aware datetime is required")
     return value.astimezone(UTC).isoformat(timespec="microseconds")
 
