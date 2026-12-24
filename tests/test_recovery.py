@@ -371,6 +371,14 @@ def test_handles_closed_after_write_failure_read_failure_and_success(tmp_path, m
     assert not open_handles
 
 
+def _file_state(root):
+    result = {}
+    for p in [root, *root.rglob("*")]:
+        data = p.readlink() if p.is_symlink() else p.read_bytes() if p.is_file() else None
+        result[p] = (p.lstat().st_mtime_ns, data)
+    return result
+
+
 @pytest.mark.parametrize("ours", [True, False])
 def test_wal_rejected_without_creating_sidecars_or_changing_files(tmp_path, ours):
     if ours:
@@ -381,25 +389,51 @@ def test_wal_rejected_without_creating_sidecars_or_changing_files(tmp_path, ours
             db.execute("CREATE TABLE unrelated (n INTEGER)")
         assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
 
-    def files():
-        return {
-            p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
-            for p in [tmp_path, *tmp_path.rglob("*")]
-        }
-
-    before = files()
+    before = _file_state(tmp_path)
     assert not any(p.name.endswith(("-wal", "-shm")) for p in before)
     denied = SnapshotReader(tmp_path, authorize=lambda *_: False)
     with pytest.raises(StorageError, match="WAL"):
         denied.latest("test")
-    assert files() == before
+    assert _file_state(tmp_path) == before
     with pytest.raises(StorageError, match="WAL"):
         _writer(tmp_path)
-    assert files() == before
+    assert _file_state(tmp_path) == before
     if ours:
         with pytest.raises(StorageError, match="WAL"):
             writer.publish(DATASET, "next", NEW, expected=first.reference)
-        assert files() == before
+        assert _file_state(tmp_path) == before
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+@pytest.mark.parametrize("kind", ["empty", "invalid", "dangling", "sqlite"])
+def test_rollback_header_with_wal_sidecar_never_opens_catalog(tmp_path, suffix, kind):
+    writer = _writer(tmp_path)
+    first = writer.publish(DATASET, "first", OLD, expected=None)
+    reader = _reader(tmp_path)
+    assert (tmp_path / "catalog.sqlite3").read_bytes()[18:20] == b"\x01\x01"
+    residue = tmp_path / ("catalog.sqlite3" + suffix)
+    if kind == "sqlite":
+        with closing(sqlite3.connect(tmp_path / "sample")) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE sample (n INTEGER)")
+            residue.write_bytes((tmp_path / ("sample" + suffix)).read_bytes())
+    elif kind == "dangling":
+        residue.symlink_to(tmp_path / "missing")
+    else:
+        residue.write_bytes(b"" if kind == "empty" else b"invalid")
+
+    before = _file_state(tmp_path)
+    for operation in (
+        lambda: reader.latest("test"),
+        lambda: reader.read("test", reference=first.reference),
+        lambda: writer.receipt("test", "first"),
+        writer.audit,
+        lambda: _writer(tmp_path),
+        lambda: writer.publish(DATASET, "next", NEW, expected=first.reference),
+    ):
+        with pytest.raises(StorageError, match="WAL"):
+            operation()
+        assert _file_state(tmp_path) == before
 
 
 @pytest.mark.parametrize("changed", [True, False])
@@ -462,3 +496,33 @@ def test_catalog_cannot_be_shared_by_two_object_roots(tmp_path, link):
     assert original.read_bytes() == before
     alias.unlink()
     assert _reader(left).latest("test").reference == first.reference
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_object_directory_link_cannot_cross_catalog_boundaries(tmp_path, existing):
+    left = _writer(tmp_path / "left")
+    initial = left.publish(DATASET, "first", OLD, expected=None)
+    left.publish(DATASET, "next", NEW, expected=initial.reference)
+    right = tmp_path / "right"
+    right.mkdir()
+    reader = _reader(right)
+    if existing:
+        writer = _writer(right)
+        first = writer.publish(DATASET, "first", OLD, expected=None)
+        writer.objects.rename(right / "original")
+    (right / "objects").symlink_to(left.objects, target_is_directory=True)
+    before = _file_state(tmp_path)
+    with pytest.raises(StorageError, match="objects"):
+        _writer(right)
+    with pytest.raises(StorageError, match="objects"):
+        reader.latest("test", include_raw=True)
+    if existing:
+        with pytest.raises(StorageError, match="objects"):
+            reader.read("test", reference=first.reference, include_raw=True)
+        with pytest.raises(StorageError, match="objects"):
+            writer.audit()
+        with pytest.raises(StorageError, match="objects"):
+            novel = replace(NEW[0], raw=b"only-for-right")
+            writer.publish(DATASET, "next", [novel], expected=first.reference)
+    assert _file_state(tmp_path) == before
+    assert not left.audit().orphans

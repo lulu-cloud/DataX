@@ -63,6 +63,26 @@ _SCHEMA = (
 )
 
 
+def _check_layout(path: Path) -> None:
+    # A rollback header alone does not prevent SQLite from opening a leftover WAL.
+    # lstat also detects dangling links without touching their targets.
+    for suffix in ("-wal", "-shm"):
+        try:
+            path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise StorageError("unexpected WAL sidecar")
+    objects = path.parent / "objects"
+    try:
+        metadata = objects.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise StorageError("objects must be a private directory")
+    if not path.exists() and any(objects.iterdir()):
+        raise StorageError("catalog missing for existing objects")
+
+
 @contextmanager
 def _rollback_only(path: Path) -> Iterator[None]:
     # Even a read-only SQLite connection can create WAL sidecars. Check bytes 18/19
@@ -72,6 +92,7 @@ def _rollback_only(path: Path) -> Iterator[None]:
         directory = path.parent.stat()
     except OSError as exc:
         raise StorageError("catalog directory unavailable") from exc
+    _check_layout(path)
     key = directory.st_dev, directory.st_ino
     with _header_lock:
         if not _active[key]:
@@ -321,12 +342,6 @@ class Store:
         self.clock = clock
         self.objects = self.root / "objects"
         self.root.mkdir(parents=True, exist_ok=True)
-        if (
-            not (self.root / "catalog.sqlite3").exists()
-            and self.objects.is_dir()
-            and any(self.objects.iterdir())
-        ):
-            raise StorageError("catalog missing for existing objects")
         with _database(self.root, write=True, initialize=True):
             self.objects.mkdir(exist_ok=True)
         _objects.sync_directory(self.root)

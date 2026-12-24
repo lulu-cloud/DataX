@@ -24,3 +24,17 @@
 - 将原生时间及前版引用的类型检查纳入回归，防止非标准序列化或比较行为破坏精确回放和前版条件。
 
 修复版本的[测试和限制](../storage-trial.md)单独记录。目录从 DTX1 更新为 DTX2，旧试验目录明确拒绝，不做隐式迁移。首轮结论只适用于本页所列 SHA，复审需另行检查新提交。
+
+
+## 第一次复审 · 需要修复
+
+**基线**　[c0057a7d3c38227017b3454fb6d5a905ddbcc46d](https://github.com/lulu-cloud/DataX/commit/c0057a7d3c38227017b3454fb6d5a905ddbcc46d)，[GitHub Actions](https://github.com/lulu-cloud/DataX/actions/runs/51632174427) 通过。
+
+**结论**　CHANGES_REQUESTED。独立 Reviewer 在隔离环境运行 57 项测试，直接复测 P1-01、P1-02、P2-01、P2-02 均通过。另核对旧格式拒绝、热日志回滚、目录别名与进程锁、八路同批重投。发现新增 P0 为 0，P1 一项阻断，P2 一项非阻断。
+
+|编号与证据|触发条件与影响|修复及复验方向|
+|---|---|---|
+|P1-03 · [storage.py 第 67–88 行](https://github.com/lulu-cloud/DataX/blob/c0057a7d3c38227017b3454fb6d5a905ddbcc46d/src/datax/storage.py#L67-L88)|主库头仍为回滚日志格式，却有残留 WAL。只读访问也可能生成 SHM 或接触不属于该清单的日志|每次连接前核对 -wal、-shm 目录项，有残留即拒绝。覆盖空文件、损坏内容、悬挂链接和 SQLite 实际生成的日志，逐次核对文件集、内容及修改时间，不清理残留|
+|P2-03 · [storage.py 第 319–358 行](https://github.com/lulu-cloud/DataX/blob/c0057a7d3c38227017b3454fb6d5a905ddbcc46d/src/datax/storage.py#L319-L358)|两个独立数据库经软链接共用 objects，可能跨目录读写或把对方在用原件误报为孤立对象|拒绝链接的原件子目录，覆盖新建及实例创建后发生替换时的读、写、审计。保持根目录别名与普通热日志恢复可用|
+
+这两项的修复用例见[恢复测试](../../tests/test_recovery.py)。复审结论只对应上述提交，后续版本需另行验收。
