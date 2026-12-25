@@ -1,6 +1,6 @@
 # DataX 当前进度 · 2026-12-26（UTC+08:00）
 
-**负责人已验收前两轮。本轮授权止于 Phase 3A。第三轮[独立复审三](reviews/phase-03a.md)对 `d8ea646` 给出 CHANGES_REQUESTED。开发端已修复两项新增问题，等待新提交独立复审及负责人验收。**
+**负责人已验收前两轮。本轮授权止于 Phase 3A。第三轮[独立复审四](reviews/phase-03a.md)对实现提交 `2d33f0f` 给出 PASS，原 11 项问题全部关闭。本次仅归档状态和评审记录，归档提交待单独复核，等待负责人验收。**
 
 ## Phase 3A · 只读历史 CSV 与分区验证
 
@@ -11,6 +11,7 @@
 - [22dd9390f2b24b29520c83f75fd7f8b4d7448178](https://github.com/lulu-cloud/DataX/commit/22dd9390f2b24b29520c83f75fd7f8b4d7448178) 的 [CI 295 项通过](https://github.com/lulu-cloud/DataX/actions/runs/51815481683/job/160190044609)。首次复审增 P1-05、P1-06。CSV v3 把稳定业务身份和实际处理证据分开，修复隔离批次中无争议证券单独重投，以及旧 DTX2 首次投影同值确认的兼容性。增加 24 项回归。
 - [3299b88f8544ce7d3e5bcf5ff9711c8e0bfb490a](https://github.com/lulu-cloud/DataX/commit/3299b88f8544ce7d3e5bcf5ff9711c8e0bfb490a) 的 [CI 319 项通过](https://github.com/lulu-cloud/DataX/actions/runs/51816241881/job/160192493500)。独立复审二关闭此前八项，留有低层重装混用同值历史处理时间的 P2-03。为保证时间语义，CSV v4 绑定处理记录与实际投递，并核验交易窗口时间下界。增加 6 项回归。
 - [d8ea646576c663fb536994647d22e2bd9f265475](https://github.com/lulu-cloud/DataX/commit/d8ea646576c663fb536994647d22e2bd9f265475) 的 [CI 325 项通过](https://github.com/lulu-cloud/DataX/actions/runs/51817167399/job/160195453487)。独立复审三关闭前九项，新增 P1-07 和 P2-04。CSV v5 在导入前排除早于预期前版发布时间的时钟，逐条绑定来源实际投递，覆盖跨批混用和旧渠道复用。增加 24 项回归。
+- [2d33f0ff777e86c921d98d20419af4262a434777](https://github.com/lulu-cloud/DataX/commit/2d33f0ff777e86c921d98d20419af4262a434777) 的 [CI 349 项测试、Ruff 和四份契约通过](https://github.com/lulu-cloud/DataX/actions/runs/51818016381/job/160198165410)。独立复审四确认时钟回退会在写入前被拒绝，旧版仍可读，正确时刻可继续发布。读取会拒绝跨批错配，同时允许沿用未更改的来源。新增 P0、P1、P2 均为 0。独立有理数计算核对 87,120 个指标位置，未见差异。
 - 本次在获准的只读本地备份中，按固定规则抽取 30 只沪深股票、242 个交易日，7,136 条窗内行、124 个缺格、1 行无效日期。未知上游时间留空。严格未复权指标有效数为零。仅在前复权价格探索模式验证有效窗口，未认证复权回测基准。
 - 初次导入、更正副本、精确回放、时点读取、定位展开和权限检查已在 SQLite 与 Parquet 路径测试。按 2、10、30 只分别测量。30 只首版逻辑体积约 7.525 / 2.192 MiB，修复后三轮中位发布耗时 449 / 542 ms。小批默认 SQLite，永久方案待确认。开发依赖新增 DuckDB 与 fsspec，常规 SQLite 运行路径不依赖两者。
 - 开发自测在 Python 3.12.13、uv 0.11.32、SQLite 3.53.1 上完成锁定安装、Ruff 双检、349 项测试、四类既有样例再现和新 Demo。CI 仅运行合成输入和小规模对照，真实数据不入仓。
