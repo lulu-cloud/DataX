@@ -202,24 +202,70 @@ def _record(item: Delivery) -> dict:
     return fields
 
 
-def _manifest(
-    db: sqlite3.Connection, dataset_id: str, reference: str | None = None
-) -> tuple[str | None, dict]:
-    query = "SELECT reference, manifest FROM snapshots WHERE dataset_id = ?"
-    if reference is None:
-        row = db.execute(query + " ORDER BY position DESC LIMIT 1", (dataset_id,)).fetchone()
-        if not row:
-            return None, {}
-    else:
-        row = db.execute(query + " AND reference = ?", (dataset_id, reference)).fetchone()
-        if not row:
-            raise LookupError("unknown snapshot")
+def _verified_manifest(db: sqlite3.Connection, dataset_id: str, row: sqlite3.Row) -> dict:
     if digest(row["manifest"].encode()) != row["reference"]:
         raise IntegrityError("corrupt manifest")
     body = json.loads(row["manifest"])
     if body["definition"]["dataset_id"] != dataset_id:
         raise IntegrityError("wrong dataset")
-    return row["reference"], body
+    # Several no-change receipts can point at the same snapshot. Only the original
+    # batch identified by its manifest can attest to this publication.
+    receipt = _batch(db, dataset_id, body["batch_id"])
+    observations, revisions = db.execute(
+        "SELECT count(*), count(revision) FROM observations WHERE dataset_id=? AND batch_id=?",
+        (dataset_id, body["batch_id"]),
+    ).fetchone()
+    if (
+        receipt is None
+        or receipt["reference"] != row["reference"]
+        or receipt["recorded_at"] != body["published_at"]
+        or receipt["version"] != body["definition"]["version"]
+        or receipt["quarantine"] is not None
+        or receipt["observation_count"] != observations
+        or receipt["revisions"] != revisions
+        or not revisions
+    ):
+        raise IntegrityError("missing or inconsistent publication receipt")
+    return body
+
+
+def _manifest(
+    db: sqlite3.Connection,
+    dataset_id: str,
+    reference: str | None = None,
+    *,
+    cutoff: str | None = None,
+) -> tuple[str | None, dict]:
+    query = "SELECT position, reference, manifest FROM snapshots WHERE dataset_id = ?"
+    if reference is not None:
+        row = db.execute(query + " AND reference = ?", (dataset_id, reference)).fetchone()
+        if not row:
+            raise LookupError("unknown snapshot")
+        return reference, _verified_manifest(db, dataset_id, row)
+
+    # A lost or misfiled head cannot be detected by walking the remaining snapshots.
+    if db.execute(
+        """SELECT 1 FROM batches b WHERE dataset_id=? AND revisions>0 AND NOT EXISTS
+           (SELECT 1 FROM snapshots s WHERE s.reference=b.reference
+            AND s.dataset_id=b.dataset_id) LIMIT 1""",
+        (dataset_id,),
+    ).fetchone():
+        raise IntegrityError("missing publication manifest")
+
+    # Check every newer candidate before skipping it. Filtering on a mutable receipt
+    # could silently move an already published correction beyond the cutoff.
+    for row in db.execute(query + " ORDER BY position DESC", (dataset_id,)):
+        body = _verified_manifest(db, dataset_id, row)
+        previous = db.execute(
+            """SELECT reference FROM snapshots WHERE dataset_id = ? AND position < ?
+               ORDER BY position DESC LIMIT 1""",
+            (dataset_id, row["position"]),
+        ).fetchone()
+        if body["previous"] != (previous["reference"] if previous else None):
+            raise IntegrityError("inconsistent snapshot order")
+        if cutoff is None or body["published_at"] <= cutoff:
+            return row["reference"], body
+    return None, {}
 
 
 def _register(db: sqlite3.Connection, dataset: Dataset, previous: dict) -> None:
@@ -561,21 +607,9 @@ class SnapshotReader:
         require_ids(dataset_id)
         if type(include_raw) is not bool:
             raise ValueError("include_raw must be a boolean")
+        cutoff = timestamp(as_of) if as_of is not None else None
         with _database(self.root) as db:
-            if reference is None and as_of is not None:
-                # Filter original publications, not later no-change receipts. Break ties by
-                # commit position. Pin the selection and verify it in one read transaction.
-                row = db.execute(
-                    """SELECT s.reference FROM snapshots s JOIN batches b
-                       USING (dataset_id, reference)
-                       WHERE s.dataset_id = ? AND b.revisions > 0 AND b.recorded_at <= ?
-                       ORDER BY s.position DESC LIMIT 1""",
-                    (dataset_id, timestamp(as_of)),
-                ).fetchone()
-                if row is None:
-                    raise LookupError("no published snapshot at cutoff")
-                reference = row["reference"]
-            selected, body = _manifest(db, dataset_id, reference)
+            selected, body = _manifest(db, dataset_id, reference, cutoff=cutoff)
             if selected is None:
                 raise LookupError("no published snapshot")
         definition = Dataset(**body["definition"])
@@ -583,7 +617,7 @@ class SnapshotReader:
             raise PermissionError("fact access denied")
         if include_raw and self.authorize(definition, True) is not True:
             raise PermissionError("raw access denied")
-        if as_of is not None and timestamp(as_of) < body["published_at"]:
+        if cutoff is not None and cutoff < body["published_at"]:
             raise ValueError("snapshot published after cutoff")
         ready = body.get("computed_at", body["published_at"])
         if ready > body["published_at"]:

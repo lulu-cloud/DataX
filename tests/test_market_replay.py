@@ -2,6 +2,8 @@
 
 import json
 import socket
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, timedelta
 from decimal import Decimal
@@ -330,6 +332,118 @@ def test_strict_selection_does_not_fall_back_on_corruption(tmp_path):
     with pytest.raises(IntegrityError):
         query.as_of(SECOND)
     assert query.as_of(FIRST).snapshot.reference == old.reference
+
+
+@pytest.mark.parametrize(
+    "damage", ["late", "zero", "wrong_count", "missing", "receipt_only", "wrong_ref"]
+)
+@pytest.mark.parametrize("confirmation", [False, True])
+def test_damaged_publication_receipt_never_hides_a_revision(tmp_path, damage, confirmation):
+    store = Store(tmp_path, clock=lambda: FIRST)
+    query = MarketQuery(reader(tmp_path))
+    rows = [sample_row("S1", n) for n in range(1, 21)]
+    first = publish_daily(store, "first", rows, expected=None, computed_at=FIRST)
+    store.clock = lambda: SECOND
+    correction = sample_row("S1", 20, sequence=2, close=21, received_at=SECOND)
+    second = publish_daily(
+        store, "correct", [correction], expected=first.reference, computed_at=SECOND
+    )
+    if confirmation:
+        same = sample_row("S1", 20, sequence=3, close=21, received_at=SECOND)
+        receipt = publish_daily(
+            store, "confirm", [same], expected=second.reference, computed_at=SECOND
+        )
+        assert receipt.reference == second.reference and receipt.revisions == 0
+    assert query.as_of(SECOND).metric("S1", DAY, "MA20")["value"] == "10.55000000"
+    assert query.as_of(SECOND - TICK).snapshot.reference == first.reference
+
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        if damage == "late":
+            db.execute(
+                "UPDATE batches SET recorded_at=? WHERE batch_id='correct'",
+                (timestamp(SECOND + timedelta(days=2)),),
+            )
+        elif damage in ("missing", "receipt_only"):
+            if damage == "missing":
+                db.execute("DELETE FROM observations WHERE batch_id='correct'")
+            db.execute("DELETE FROM batches WHERE batch_id='correct'")
+        elif damage == "wrong_ref":
+            db.execute(
+                "UPDATE batches SET reference=? WHERE batch_id='correct'", (first.reference,)
+            )
+        else:
+            db.execute(
+                "UPDATE batches SET revisions=? WHERE batch_id='correct'",
+                (0 if damage == "zero" else 2,),
+            )
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert bool(db.execute("PRAGMA foreign_key_check").fetchall()) == (
+            damage == "receipt_only"
+        )
+
+    for cutoff in (FIRST, SECOND, SECOND + timedelta(days=3)):
+        with pytest.raises(IntegrityError, match="publication receipt"):
+            query.as_of(cutoff)
+    with pytest.raises(IntegrityError, match="publication receipt"):
+        query.replay(second.reference, as_of=SECOND)
+    intact = query.replay(first.reference, as_of=SECOND)
+    assert intact.metric("S1", DAY, "MA20")["value"] == "10.50000000"
+
+
+@pytest.mark.parametrize("damage", ["removed", "wrong_dataset"])
+def test_missing_or_misfiled_manifest_cannot_silently_move_the_head_back(tmp_path, damage):
+    store = Store(tmp_path, clock=lambda: FIRST)
+    query = MarketQuery(reader(tmp_path))
+    first = publish_daily(store, "a", [sample_row("S1", 20)], expected=None, computed_at=FIRST)
+    latest = publish_daily(
+        store,
+        "b",
+        [sample_row("S1", 20, sequence=2, close=21)],
+        expected=first.reference,
+        computed_at=FIRST,
+    )
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        if damage == "removed":
+            db.execute("DELETE FROM snapshots WHERE reference=?", (latest.reference,))
+        else:
+            db.execute(
+                "UPDATE snapshots SET dataset_id='other' WHERE reference=?", (latest.reference,)
+            )
+        db.commit()
+    with pytest.raises(IntegrityError, match="missing publication manifest"):
+        query.as_of(FIRST)
+    assert query.replay(first.reference, as_of=FIRST).bar("S1", DAY)["strict_close"] == "20"
+
+
+def test_same_time_publications_need_an_intact_commit_order(tmp_path):
+    store = Store(tmp_path, clock=lambda: FIRST)
+    query = MarketQuery(reader(tmp_path))
+    first = publish_daily(store, "a", [sample_row("S1", 20)], expected=None, computed_at=FIRST)
+    latest = publish_daily(
+        store,
+        "b",
+        [sample_row("S1", 20, sequence=2, close=21)],
+        expected=first.reference,
+        computed_at=FIRST,
+    )
+    same = publish_daily(
+        store,
+        "c",
+        [sample_row("S1", 20, sequence=3, close=21)],
+        expected=latest.reference,
+        computed_at=FIRST,
+    )
+    assert same.revisions == 0 and same.reference == latest.reference
+    assert query.as_of(FIRST).bar("S1", DAY)["strict_close"] == "21"
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        db.execute("UPDATE snapshots SET position=100 WHERE reference=?", (first.reference,))
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    with pytest.raises(IntegrityError, match="snapshot order"):
+        query.as_of(FIRST)
+    assert query.replay(latest.reference, as_of=FIRST).bar("S1", DAY)["strict_close"] == "21"
 
 
 def test_partial_calendar_and_retrospective_cannot_expose_later_sessions(tmp_path):

@@ -27,6 +27,8 @@ class Row:
         close_at(self.expected_day)
         if type(self.line) is not int or self.line < 1 or type(self.raw) is not bytes:
             raise ValueError("a source line number and bytes are required")
+        if self.line != DAYS.index(self.expected_day) + 1:
+            raise ValueError("source line does not match the requested session")
         timestamp(self.received_at)
         if self.received_at < close_at(self.expected_day):
             raise ValueError("receipt before requested session closed")
@@ -38,10 +40,17 @@ def _unique(pairs: list[tuple]) -> dict:
     return dict(pairs)
 
 
+def _reject_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def decode(row: Row) -> dict:
     try:
         value = json.loads(
-            row.raw.decode("utf-8"), object_pairs_hook=_unique, parse_float=Decimal
+            row.raw.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_float=Decimal,
+            parse_constant=_reject_constant,
         )
     except (InvalidOperation, RecursionError) as exc:
         raise ValueError("invalid JSON number or nesting") from exc

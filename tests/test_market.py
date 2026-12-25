@@ -101,6 +101,33 @@ def test_out_of_range_decimal_does_not_abort_other_lines(tmp_path):
     assert view.bar("S1", DAYS[20])["strict_close"] == "21"
 
 
+@pytest.mark.parametrize("literal", [b"NaN", b"Infinity", b"-Infinity"])
+def test_invalid_json_constant_in_an_unused_field_is_still_a_gap(tmp_path, literal):
+    row = sample_row("S1", 20)
+    bad = row.raw[:-1] + b', "unused": ' + literal + b"}"
+    rows = [sample_row("S1", n) for n in range(16, 20)]
+    query, view = publish(tmp_path, [*rows, replace(row, raw=bad)])
+    gap = view.bar("S1", DAYS[19])
+    assert (gap["file"], gap["line"], gap["flags"]) == (
+        "S1.jsonl",
+        20,
+        ["invalid", "decode_error"],
+    )
+    assert query.expand(view.source_reference, "S1", DAYS[19], as_of=FIRST) == bad
+    result = view.metric("S1", DAYS[19], "MA5")
+    assert result["value"] is None and result["valid_days"] == 4
+
+
+def test_wrong_locator_cannot_create_a_revision_for_the_same_bytes(tmp_path):
+    row = sample_row("S1", 20)
+    query, view = publish(tmp_path, [row])
+    with pytest.raises(ValueError, match="line does not match"):
+        replace(row, sequence=2, delivery_id="moved", line=1)
+    current = query.as_of(SECOND)
+    assert current.snapshot == view.snapshot
+    assert current.bar("S1", DAYS[19])["revision"] == 1
+
+
 def test_r2_wrong_security_or_bad_date_cannot_supply_a_window(tmp_path):
     rows = [sample_row("S1", n) for n in range(1, 6)]
     rows[2] = sample_row("S1", 3, code="002")
