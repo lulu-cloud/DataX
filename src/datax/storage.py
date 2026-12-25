@@ -6,7 +6,7 @@ import stat
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -30,6 +30,15 @@ class Conflict(Exception):
 
 class _Quarantine(Exception):
     """An unresolved delivery prevents publishing the whole batch."""
+
+
+@dataclass(frozen=True)
+class Projection:
+    """A trusted, deterministic write-time calculation over the exact merged facts."""
+
+    version: str
+    computed_at: datetime
+    build: Callable[[tuple[Fact, ...]], str]
 
 
 _APPLICATION_ID = 0x44545832  # DTX2
@@ -254,7 +263,12 @@ def _is_retry(
 
 
 def _merge(
-    db: sqlite3.Connection, dataset: Dataset, previous: dict, records: list[dict]
+    db: sqlite3.Connection,
+    dataset: Dataset,
+    previous: dict,
+    records: list[dict],
+    *,
+    origin_batch: str | None = None,
 ) -> tuple[list[dict], list[int | None]]:
     facts = {_key(f): f for f in previous.get("facts", [])}
     # A new definition must never silently reinterpret carried-forward values.
@@ -312,6 +326,8 @@ def _merge(
             revision = old["revision"] + 1 if old else 1
             revisions[index] = revision
             facts[key] = dict(item, revision=revision)
+            if origin_batch is not None:
+                facts[key]["origin_batch"] = origin_batch
             remaining.discard(key)
     if remaining:
         raise Conflict("new definition requires a complete replacement")
@@ -379,6 +395,7 @@ class Store:
         deliveries: Sequence[Delivery],
         *,
         expected: str | None,
+        projection: Projection | None = None,
     ) -> Receipt:
         require_ids(batch_id)
         if expected is not None:
@@ -393,7 +410,11 @@ class Store:
         if any(type(item) is not Delivery for item in items):
             raise TypeError("expected exact Delivery instances")
         records = [_record(item) for item in items]
-        request = digest(_encode([asdict(dataset), records]).encode())
+        inputs = [asdict(dataset), records]
+        if projection is not None:
+            require_ids(projection.version)
+            inputs.extend((projection.version, timestamp(projection.computed_at)))
+        request = digest(_encode(inputs).encode())
         name = dataset.dataset_id
         with _database(self.root, write=True) as db:
             existing = _batch(db, name, batch_id)
@@ -408,10 +429,35 @@ class Store:
             _register(db, dataset, previous)
             quarantine = None
             try:
-                facts, revisions = _merge(db, dataset, previous, records)
+                facts, revisions = _merge(
+                    db,
+                    dataset,
+                    previous,
+                    records,
+                    origin_batch=batch_id if projection else None,
+                )
             except _Quarantine as exc:
                 quarantine = str(exc)
                 facts, revisions = [], [None] * len(records)
+
+            count = sum(revision is not None for revision in revisions)
+            extra = {}
+            if count and projection is not None:
+                computed = timestamp(projection.computed_at)
+                if computed < previous.get("published_at", "") or any(
+                    f["available_at"] > computed for f in facts
+                ):
+                    raise ValueError("calculation predates inputs")
+                # No mutable catalog records, raw objects or write handle reach the function.
+                derived = projection.build(tuple(_fact(f, None) for f in facts))
+                require_ids(derived)
+                extra = {
+                    "derived": derived,
+                    "computed_at": computed,
+                    "plan": projection.version,
+                }
+            elif count and "derived" in previous:
+                raise Conflict("cannot drop a published projection")
 
             incoming = {r["raw_digest"]: d.raw for r, d in zip(records, items, strict=True)}
             self._archive(db, incoming, facts)
@@ -424,7 +470,8 @@ class Store:
             if any(item["available_at"] > now for item in records):
                 raise ValueError("data not yet available")
 
-            count = sum(revision is not None for revision in revisions)
+            if extra and extra["computed_at"] > now:
+                raise ValueError("calculation not yet available")
             reference = None if quarantine else current
             if count:
                 manifest = _encode(
@@ -434,6 +481,7 @@ class Store:
                         "previous": current,
                         "published_at": now,
                         "facts": facts,
+                        **extra,
                     }
                 )
                 reference = digest(manifest.encode())
@@ -475,6 +523,11 @@ class Store:
             return Receipt(name, batch_id, reference, count, quarantine)
 
 
+def _fact(item: dict, raw: bytes | None) -> Fact:
+    fields = dict(item, available_at=datetime.fromisoformat(item["available_at"]))
+    return Fact(**fields, raw=raw)
+
+
 class SnapshotReader:
     """Reads one committed manifest. The trusted host checks current scope on every call."""
 
@@ -484,6 +537,12 @@ class SnapshotReader:
 
     def latest(self, dataset_id: str, *, include_raw: bool = False) -> Snapshot:
         return self._read(dataset_id, None, None, include_raw)
+
+    def as_of(
+        self, dataset_id: str, cutoff: datetime, *, include_raw: bool = False
+    ) -> Snapshot:
+        timestamp(cutoff)
+        return self._read(dataset_id, None, cutoff, include_raw)
 
     def read(
         self,
@@ -503,6 +562,19 @@ class SnapshotReader:
         if type(include_raw) is not bool:
             raise ValueError("include_raw must be a boolean")
         with _database(self.root) as db:
+            if reference is None and as_of is not None:
+                # Filter original publications, not later no-change receipts. Break ties by
+                # commit position. Pin the selection and verify it in one read transaction.
+                row = db.execute(
+                    """SELECT s.reference FROM snapshots s JOIN batches b
+                       USING (dataset_id, reference)
+                       WHERE s.dataset_id = ? AND b.revisions > 0 AND b.recorded_at <= ?
+                       ORDER BY s.position DESC LIMIT 1""",
+                    (dataset_id, timestamp(as_of)),
+                ).fetchone()
+                if row is None:
+                    raise LookupError("no published snapshot at cutoff")
+                reference = row["reference"]
             selected, body = _manifest(db, dataset_id, reference)
             if selected is None:
                 raise LookupError("no published snapshot")
@@ -513,17 +585,19 @@ class SnapshotReader:
             raise PermissionError("raw access denied")
         if as_of is not None and timestamp(as_of) < body["published_at"]:
             raise ValueError("snapshot published after cutoff")
+        ready = body.get("computed_at", body["published_at"])
+        if ready > body["published_at"]:
+            raise IntegrityError("result unavailable at publication")
         facts = []
         objects = {}
         for item in body["facts"]:
-            if item["available_at"] > body["published_at"]:
+            if item["available_at"] > ready:
                 raise IntegrityError("fact unavailable at publication")
             name = item["raw_digest"]
             if name not in objects:
                 raw = _objects.verified(self.root / "objects", name)
                 objects[name] = raw if include_raw else None
-            item["available_at"] = datetime.fromisoformat(item["available_at"])
-            facts.append(Fact(**item, raw=objects[name]))
+            facts.append(_fact(item, objects[name]))
         return Snapshot(
             selected,
             body["previous"],
@@ -531,4 +605,5 @@ class SnapshotReader:
             body["batch_id"],
             datetime.fromisoformat(body["published_at"]),
             tuple(facts),
+            body.get("derived"),
         )

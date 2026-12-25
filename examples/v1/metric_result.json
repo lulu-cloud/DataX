@@ -1,0 +1,96 @@
+{
+  "sample_version": "synthetic.v1",
+  "contract_version": "research.draft.1",
+  "dataset_id": "demo.daily",
+  "dataset_version": 1,
+  "events": [],
+  "gaps": [],
+  "inputs": [
+    {
+      "day": "2025-01-28",
+      "revision": 1,
+      "source": "synthetic",
+      "delivery_id": "S1/2025-01-28/1",
+      "origin_batch": "first",
+      "sequence": 1,
+      "available_at": "2025-03-31T07:10:00.000000+00:00",
+      "raw_digest": "7b121d235d99e911535016d6bf7634c8b69bf0aff80ad05f5a301b7e01d2beb2",
+      "close": "16"
+    },
+    {
+      "day": "2025-01-29",
+      "revision": 1,
+      "source": "synthetic",
+      "delivery_id": "S1/2025-01-29/1",
+      "origin_batch": "first",
+      "sequence": 1,
+      "available_at": "2025-03-31T07:10:00.000000+00:00",
+      "raw_digest": "89be32e131a9d9e1d01fa715566045a7ca1db53f5697f518b0c96f63b81c2249",
+      "close": "17"
+    },
+    {
+      "day": "2025-01-30",
+      "revision": 1,
+      "source": "synthetic",
+      "delivery_id": "S1/2025-01-30/1",
+      "origin_batch": "first",
+      "sequence": 1,
+      "available_at": "2025-03-31T07:10:00.000000+00:00",
+      "raw_digest": "2d6d135de374763e69978d3b343250b859c892b35853e8ccc018f6a5822fb127",
+      "close": "18"
+    },
+    {
+      "day": "2025-01-31",
+      "revision": 1,
+      "source": "synthetic",
+      "delivery_id": "S1/2025-01-31/1",
+      "origin_batch": "first",
+      "sequence": 1,
+      "available_at": "2025-03-31T07:10:00.000000+00:00",
+      "raw_digest": "345638fdb1e95a820dad3bbc0b7b634455ad8940240eb2735c59a348e69f9a45",
+      "close": "19"
+    },
+    {
+      "day": "2025-02-03",
+      "revision": 2,
+      "source": "synthetic",
+      "delivery_id": "S1/2025-02-03/2",
+      "origin_batch": "correction",
+      "sequence": 2,
+      "available_at": "2025-04-01T07:10:00.000000+00:00",
+      "raw_digest": "55207cc2e84d6d141e00fe7313c031ae15d384f8d7c79b14039d9f2270f06505",
+      "close": "21"
+    }
+  ],
+  "valid_days": 5,
+  "value": "18.20000000",
+  "warmup": false,
+  "source_reference": "0186fc7b2f476215724cce7370613ec277dbc10e1ea00b2aba08ff35644ef97f",
+  "snapshot": "0186fc7b2f476215724cce7370613ec277dbc10e1ea00b2aba08ff35644ef97f",
+  "mode": "strict",
+  "entity_id": "S1",
+  "day": "2025-02-03",
+  "definition": {
+    "basis": "unadjusted",
+    "calendar": "XDEMO.v1",
+    "definition_version": 1,
+    "field": "close",
+    "frequency": "session",
+    "implementation": "decimal.v1",
+    "include_current": true,
+    "method": "mean",
+    "missing": "null_on_any_gap",
+    "name": "MA5",
+    "parameters": {
+      "window": 5
+    },
+    "required_days": 5,
+    "rounding": "half_even_8",
+    "unit": "price_unit"
+  },
+  "unit": "CNY",
+  "computed_at": "2025-04-01T07:20:00.000000+00:00",
+  "available_at": "2025-04-01T07:20:00.000000+00:00",
+  "published_at": "2025-04-01T07:30:00.000000+00:00",
+  "as_of": "2025-04-01T07:30:00.000000+00:00"
+}

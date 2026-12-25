@@ -4,17 +4,30 @@ DataX 是独立的数据与指标平台，首个目标领域是股票市场。�
 
 例如，今天缺少收盘价，数据源只返回几个月前的前收。DataX 应标明观测日期和回退原因，严格查询不能把这个价格当作今天的收盘。之后补齐数据，昨天的研究引用仍应指向原来的版本。
 
-**[Phase 0 独立评审](docs/reviews/phase-00.md) 已通过，Phase 1 已实现本地最小发布流程。** 当前只用合成数据验证 Catalog 与 Storage。尚无证券模型、真实采集、指标计算、完整时点查询或远程服务。
+**[Phase 1 已验收](docs/reviews/phase-01.md)。[Phase 2](docs/phase-02.md) 可以离线演示股票日线更正、指标计算和历史回放。** 全部使用合成输入。真实行情、通用指标引擎、统一查询服务和消费方接入留待后续。评审状态见[当前进度](docs/STATUS.md)。
+
+## 先看收盘价更正如何影响均线
+
+用 Python 3.12 和 uv 0.11.32，在仓库根目录运行。首次安装需要可用的依赖缓存或下载依赖。程序创建独立临时目录，结束时清理。
+
+```sh
+uv run --locked python -m datax.demo
+```
+
+股票 S1 的未复权收盘价从 1 元涨到 60 元。把第 20 个交易日收盘从 20 更正到 21，MA5 从 18 变成 18.2，MA20 从 10.5 变成 10.55。第 25 日 MA5 已经不受影响，5 日收益的分母却刚好用到第 20 日，收益从 0.25 变成 0.19047619。旧版回放仍读到 20。程序还会尝试越过历史截止时间，再演示窗口里缺一天的返回值。
+
+试试 `uv run --locked python -m datax.demo --day 40 --delta 5`，观察第 45 日的收益。再读[交易日历、质量和版本规则](docs/phase-02.md)，或用[四份 JSON](examples/v1/README.md)核对原始行及指标输入。
 
 ## 本地验证
 
-使用 Python 3.12、uv 0.11.32，在仓库根目录运行以下命令。
+在仓库根目录运行以下命令。
 
 ```sh
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked pytest -q
+uv run --locked python examples/contracts.py --check
 ```
 
 首次同步需要下载依赖。测试使用本机临时目录、SQLite 和合成样本，无需密钥或外部服务。CI 以非编辑模式安装。`datax.config.load_settings()` 读取可选变量 `DATAX_LOG_LEVEL`，默认 `INFO`。不自动加载 .env 或修改宿主日志配置。

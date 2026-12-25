@@ -66,6 +66,7 @@ class Fact:
     raw_digest: str
     revision: int
     raw: bytes | None
+    origin_batch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class Snapshot:
     batch_id: str
     published_at: datetime
     facts: tuple[Fact, ...]
+    derived: str | None = None
 
 
 @dataclass(frozen=True)

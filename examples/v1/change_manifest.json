@@ -1,0 +1,42 @@
+{
+  "sample_version": "synthetic.v1",
+  "contract_version": "research.draft.1",
+  "dataset_id": "demo.daily",
+  "dataset_version": 1,
+  "cursor_from": "c8b37f17f7e5b9a0945a714f6ec3e59659f648ea46dbc57f1e7926996553d10e",
+  "cursor_to": "0186fc7b2f476215724cce7370613ec277dbc10e1ea00b2aba08ff35644ef97f",
+  "published_at": "2025-04-01T07:30:00.000000+00:00",
+  "changes": [
+    {
+      "change_id": "0186fc7b2f476215724cce7370613ec277dbc10e1ea00b2aba08ff35644ef97f/S1/2025-02-03/close",
+      "kind": "correction",
+      "entity_id": "S1",
+      "day": "2025-02-03",
+      "field": "close",
+      "before": {
+        "close": "20",
+        "revision": 1,
+        "raw_digest": "33c069390f33f49379fc37411f74dbebaa9b66215faaf9ed41aee4445f0e1873"
+      },
+      "after": {
+        "close": "21",
+        "revision": 2,
+        "raw_digest": "55207cc2e84d6d141e00fe7313c031ae15d384f8d7c79b14039d9f2270f06505"
+      },
+      "affected_inputs": {
+        "MA5": {
+          "first": "2025-02-03",
+          "last": "2025-02-07"
+        },
+        "MA20": {
+          "first": "2025-02-03",
+          "last": "2025-02-28"
+        },
+        "RETURN5": {
+          "first": "2025-02-03",
+          "last": "2025-02-10"
+        }
+      }
+    }
+  ]
+}
