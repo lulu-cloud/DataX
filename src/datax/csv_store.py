@@ -4,6 +4,7 @@ import json
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from time import perf_counter
 
@@ -88,7 +89,9 @@ class CsvWriter:
         self.layout = layout
         self.dataset = definition(layout)
 
-    def _prior(self, expected: str, inputs: set[tuple[str, str]]) -> dict:
+    def _prior(
+        self, expected: str, inputs: set[tuple[str, str]]
+    ) -> tuple[datetime, dict[str, list[Fact]]]:
         prior = SnapshotReader(self.store.root, authorize=lambda d, _: d == self.dataset)
         entities = frozenset(entity for entity, _ in inputs)
         snapshot = prior._read(self.dataset.dataset_id, expected, None, True, entities=entities)
@@ -97,7 +100,7 @@ class CsvWriter:
             if fact.key == "csv" and (fact.entity_id, fact.source) not in inputs:
                 raise Conflict("resubmit every existing source for each replaced symbol")
             facts[fact.entity_id].append(fact)
-        return facts
+        return in_utc(snapshot.published_at), facts
 
     @staticmethod
     def _unchanged(files: list[CsvInput], prior: dict[str, Fact]) -> bool:
@@ -119,7 +122,7 @@ class CsvWriter:
         if receipt and receipt.reference:
             # The storage contract verifies its own receipt. The CSV layer must
             # also verify that the receipt resolves to these inputs and matrix.
-            saved = self._prior(receipt.reference, keys)
+            _, saved = self._prior(receipt.reference, keys)
             for entity, files in by_entity.items():
                 if not saved.get(entity):
                     raise IntegrityError("receipt missing input entity")
@@ -149,19 +152,25 @@ class CsvWriter:
             by_entity[identity(file.symbol)].append(file)
         if receipt := self._retry(batch, keys, by_entity):
             return Imported(receipt, 0.0, 0)
-        prior = self._prior(expected, keys) if expected is not None else {}
+        published, prior = self._prior(expected, keys) if expected is not None else (None, {})
 
         imported = in_utc(self.store.clock())
         if imported < WINDOW_END:
             raise ValueError("trial requires a completed calendar window")
+        # A replacement may retain older channels. Waiting until commit to check
+        # the clock could put the new matrix before one of its retained inputs.
+        if published is not None and imported < published:
+            raise ValueError("processing clock moved backwards since prior publication")
         prepared = []
         # Confirmations must advance the observed order in Store._merge, but must
         # not create a new copy of the matrix just because the clock advanced.
         changed = {}
-        presence = {}
+        timings = {}
+        origins: dict[str, dict[str, Fact | Delivery]] = defaultdict(dict)
         for entity, sources in by_entity.items():
             if previous := prior.get(entity):
-                matrix, existing, times = split_facts(sources[0].symbol, previous)
+                matrix, existing, _ = split_facts(sources[0].symbol, previous)
+                origins[entity].update(existing)
                 if self._unchanged(sources, existing):
                     for fact in [*existing.values(), matrix]:
                         prepared.append(
@@ -171,12 +180,10 @@ class CsvWriter:
                                 fact.key,
                                 fact.value,
                                 fact.raw,
-                                times if fact.key == "bars" else None,
+                                fact.processing,
                             )
                         )
                     continue
-                for channel, fact in existing.items():
-                    presence[entity, channel] = json.loads(fact.value)["session_presence"]
             changed[entity] = sources
         calculation = 0.0
         computed = imported
@@ -191,7 +198,10 @@ class CsvWriter:
                     # missing/withdrawn row to remove a previously observed session.
                     days = {bar["day"] for bar in bars}
                     present = "".join("1" if day in days else "0" for day in SESSIONS)
-                    old = presence.get((entity, file.channel))
+                    prior_file = origins[entity].get(file.channel)
+                    old = (
+                        json.loads(prior_file.value)["session_presence"] if prior_file else None
+                    )
                     if old and any(was > now for was, now in zip(old, present, strict=True)):
                         raise Conflict("replacement omitted previously observed sessions")
                     manifest = dict(
@@ -213,7 +223,7 @@ class CsvWriter:
                 computed = in_utc(self.store.clock())
                 if not imported <= parsed <= computed:
                     raise ValueError("processing clock moved backwards")
-                times = {
+                timings[entity] = {
                     "imported_at": timestamp(imported),
                     "parsed_at": timestamp(parsed),
                     "computed_at": timestamp(computed),
@@ -221,12 +231,12 @@ class CsvWriter:
                 rows.append(("", *(None for _ in COLUMNS[1:-1]), encode({"issues": issues})))
                 matrix = pack(db, rows)
                 value = descriptor(manifests)
-                prepared.append(("datax", entity, "bars", value, matrix, times))
+                prepared.append(("datax", entity, "bars", value, matrix, None))
         available = in_utc(self.store.clock())
         if computed > available:
             raise ValueError("calculation not yet available")
         deliveries = []
-        for channel, entity, key, value, raw, times in prepared:
+        for channel, entity, key, value, raw, proof in prepared:
             item = Delivery(
                 channel,
                 f"{batch}/{entity}/{key}",
@@ -236,9 +246,19 @@ class CsvWriter:
                 value,
                 available,
                 raw,
+                proof,
             )
-            if times is not None:
-                item = replace(item, processing=processing(item, times))
+            if key == "csv":
+                # Store._merge retains equal values, including their original delivery.
+                previous = origins[entity].get(channel)
+                if previous is None or previous.value != value:
+                    origins[entity][channel] = item
+            elif proof is None:
+                # All channels for this entity precede its matrix. A confirmation
+                # keeps its existing proof because it creates no new materialization.
+                item = replace(
+                    item, processing=processing(item, timings[entity], origins[entity])
+                )
             deliveries.append(item)
         try:
             receipt = self.store.publish(

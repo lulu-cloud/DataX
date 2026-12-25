@@ -259,7 +259,12 @@ def test_return_to_same_price_cannot_borrow_a_different_delivery_clock(trial, la
         "changed_id": replace(current, delivery_id="other"),
         "changed_sequence": replace(current, sequence=2),
         "changed_available": replace(current, available_at=as_of),
-        "before_window": replace(current, processing=processing(current, early)),
+        "before_window": replace(
+            current,
+            processing=processing(
+                current, early, {releases[2]["csv"].source: releases[2]["csv"]}
+            ),
+        ),
     }
     for name, matrix in bad.items():
         other = reload(name, matrix)
@@ -480,3 +485,219 @@ def test_first_projection_on_a_confirmation_needs_no_plan_in_prior_snapshot(tmp_
     reader = SnapshotReader(tmp_path, authorize=lambda *_: True)
     assert reader.read(dataset.dataset_id, reference=first.reference).facts[0].value == "20"
     assert reader.latest(dataset.dataset_id).facts[0].value == "21"
+
+
+@pytest.mark.parametrize(
+    "case", ["channel_a", "channel_z", "single", "new_symbol", "confirm", "older", "untrusted"]
+)
+def test_clock_catch_up_at_commit_cannot_publish_a_backdated_replacement(trial, case):
+    writer, query = trial
+    channels = case.startswith("channel_")
+    retained = [replace(sample(), channel=case[-1])] if channels else []
+    original = [sample(), *retained]
+    symbol = "009901.SZ" if case == "new_symbol" else SYMBOL
+    replacement = [sample(symbol, correct=DAY), *retained]
+    files = original if case == "confirm" else replacement
+    edition = {"older": 3, "untrusted": None}.get(case, 5)
+    # The retained source became available at T. Other cases make the previous
+    # availability earlier than T so checking only individual files cannot pass.
+    start = SECOND if channels else FIRST
+    writer.store.clock = iter([start] * 4 + [SECOND]).__next__
+    first = writer.publish(original, edition=4, expected=None).receipt
+    catalog = writer.store.root / "catalog.sqlite3"
+    before = catalog.read_bytes(), set(writer.store.objects.iterdir())
+    ticks = 2 if case == "confirm" else 4
+    writer.store.clock = iter([SECOND - timedelta(microseconds=1)] * ticks + [SECOND]).__next__
+    with pytest.raises(ValueError, match="prior publication"):
+        writer.publish(files, edition=edition, expected=first.reference)
+    assert (catalog.read_bytes(), set(writer.store.objects.iterdir())) == before
+    assert query.bar(SYMBOL, DAY, as_of=SECOND)["snapshot"] == first.reference
+
+    # Same instant in a different timezone is a valid retry after a rejected import.
+    writer.store.clock = lambda: SECOND.astimezone(ZoneInfo("America/New_York"))
+    repaired = writer.publish(files, edition=edition, expected=first.reference).receipt
+    assert repaired.quarantine == {
+        "older": "out_of_order",
+        "untrusted": "untrusted_sequence",
+    }.get(case)
+    changed = case not in ("confirm", "older", "untrusted")
+    assert repaired.revisions == (2 if changed else 0)
+    assert bool(repaired.reference) == (repaired.quarantine is None)
+    head = repaired.reference or first.reference
+
+    def verify(bar, corrected):
+        if channels:
+            assert bar["close"] is None and bar["reasons"] == ["source_conflict"]
+            assert sorted(c["close"] for c in bar["candidates"]) == [
+                "20",
+                "21" if corrected else "20",
+            ]
+        else:
+            assert bar["close"] == ("21" if corrected else "20")
+        for candidate in bar["candidates"]:
+            locator = candidate["locator"]
+            assert (
+                query.expand(locator, as_of=SECOND).split(b",")[5].decode()
+                == candidate["close"]
+            )
+
+    def replay():
+        # All original, corrected, confirmation and quarantine receipts precede the clock read.
+        writer.store.clock = lambda: pytest.fail("a replay must not sample the new clock")
+        assert writer.publish(original, edition=4, expected=None).receipt == first
+        assert (
+            writer.publish(files, edition=edition, expected=first.reference).receipt == repaired
+        )
+        verify(query.bar(SYMBOL, DAY, as_of=SECOND, reference=first.reference), False)
+        verify(query.bar(symbol, DAY, as_of=SECOND, reference=head), changed)
+
+    verify(query.bar(symbol, DAY, as_of=SECOND), changed)
+    replay()
+    writer.store.clock = lambda: SECOND
+    follow_up = [sample(symbol), *retained] if changed else replacement
+    final = writer.publish(follow_up, edition=6, expected=head).receipt
+    assert final.revisions == 2
+    verify(query.bar(symbol, DAY, as_of=SECOND), not changed)
+    replay()
+    assert writer.publish(follow_up, edition=6, expected=head).receipt == final
+    assert not any(vars(writer.store.audit()).values())
+
+
+def test_dst_rollback_across_csv_releases_is_compared_by_instant(trial):
+    writer, query = trial
+    writer.store.clock = lambda: EARLY
+    first = writer.publish([sample()], edition=1, expected=None).receipt
+    writer.store.clock = lambda: LATE.replace(minute=15)
+    changed = writer.publish([sample(correct=DAY)], edition=2, expected=first.reference).receipt
+    assert query.bar(SYMBOL, DAY, as_of=EARLY)["close"] == "20"
+    assert query.bar(SYMBOL, DAY, as_of=LATE)["close"] == "21"
+    writer.store.clock = iter([EARLY] * 4 + [LATE]).__next__
+    with pytest.raises(ValueError, match="prior publication"):
+        writer.publish([sample()], edition=3, expected=changed.reference)
+    writer.store.clock = lambda: LATE
+    writer.publish([sample()], edition=3, expected=changed.reference)
+    assert query.bar(SYMBOL, DAY, as_of=LATE)["close"] == "20"
+
+
+def test_confirmation_and_quarantine_can_overlap_processing_but_not_reverse_commit_order(trial):
+    writer, query = trial
+    original = [sample()]
+    correction = [sample(correct=DAY)]
+    rejected = writer.publish(original, edition=None, expected=None).receipt
+    assert rejected.quarantine == "untrusted_sequence" and rejected.reference is None
+    # There is no published parent before the first successful batch.
+    writer.store.clock = iter([FIRST] * 4 + [SECOND]).__next__
+    first = writer.publish(original, edition=1, expected=None).receipt
+    assert query.bar(SYMBOL, DAY, as_of=SECOND)["close"] == "20"
+    later = SECOND + timedelta(minutes=1)
+    writer.store.clock = lambda: later
+    same = writer.publish(original, edition=4, expected=first.reference).receipt
+    older = writer.publish(correction, edition=3, expected=first.reference).receipt
+    assert same.reference == first.reference and not same.revisions
+    assert older.quarantine == "out_of_order" and older.reference is None
+    writer.store.clock = lambda: SECOND
+    with pytest.raises(ValueError, match="batch clock moved backwards"):
+        writer.publish(correction, edition=5, expected=first.reference)
+    assert query.bar(SYMBOL, DAY, as_of=later)["snapshot"] == first.reference
+    writer.store.clock = iter([SECOND] * 4 + [later]).__next__
+    changed = writer.publish(correction, edition=5, expected=first.reference).receipt
+    assert changed.revisions == 2
+    assert query.bar(SYMBOL, DAY, as_of=SECOND)["close"] == "20"
+    current = query.bar(SYMBOL, DAY, as_of=later)
+    assert current["close"] == "21" and current["imported_at"] == timestamp(SECOND)
+    writer.store.clock = lambda: pytest.fail("a replay must not sample the new clock")
+    for files, edition, receipt in (
+        (original, None, rejected),
+        (original, 1, first),
+        (original, 4, same),
+        (correction, 3, older),
+        (correction, 5, changed),
+    ):
+        assert writer.publish(files, edition=edition, expected=None).receipt == receipt
+    assert not any(vars(writer.store.audit()).values())
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_individually_valid_deliveries_cannot_be_mixed_across_batches(trial, dual):
+    writer, _ = trial
+    files = [sample(), replace(sample(), channel="extra")] if dual else [sample()]
+
+    def release(name, imported, available, edition=3, extra=False):
+        ticks = [imported] * (5 if extra else 3) + [available] * 2
+        store = Store(writer.store.root / name, clock=iter(ticks).__next__)
+        branch = CsvWriter(store, layout=writer.layout, archive_allowed=True)
+        batch = [*files, sample("609901.SH")] if extra else files
+        branch.publish(batch, edition=edition, expected=None)
+        reader = SnapshotReader(store.root, authorize=lambda *_: True)
+        snapshot = reader.latest(writer.dataset.dataset_id, include_raw=True)
+        return {f.source: _delivery(f) for f in snapshot.facts if SYMBOL in f.entity_id}
+
+    x = release("x", FIRST, SECOND, extra=True)
+    y = release("y", SECOND, SECOND)
+    older = release("older", SECOND, SECOND, edition=2)
+    assert x["datax"].raw == y["datax"].raw
+    assert x["datax"].delivery_id != y["datax"].delivery_id
+
+    def restored(name, rows):
+        store = Store(writer.store.root / name, clock=lambda: SECOND)
+        receipt = store.publish(writer.dataset, "reload", list(rows.values()), expected=None)
+        assert receipt.reference and not any(vars(store.audit()).values())
+        return CsvQuery(store.root, layout=writer.layout, authorize=lambda *_: True)
+
+    for name, rows, imported in [("exact-x", x, FIRST), ("exact-y", y, SECOND)]:
+        bar = restored(name, rows).bar(SYMBOL, DAY, as_of=SECOND)
+        assert bar["imported_at"] == timestamp(imported)
+        assert bar["close"] == (None if dual else "20")
+    mixed = {
+        "cross-batch": dict(y, datax=x["datax"]),
+        "foreign-channel": dict(y, teaching=x["teaching"]),
+        "all-older": dict(older, datax=y["datax"]),
+    }
+    if dual:
+        early = release("early", FIRST, FIRST)
+        mixed["split-maxima"] = dict(y, teaching=early["teaching"], extra=older["extra"])
+        # One matching new channel must not cover for an unrelated older one.
+        mixed["unrelated-old"] = dict(y, extra=older["extra"])
+
+    for name, rows in mixed.items():
+        query = restored(name, rows)
+        with pytest.raises(IntegrityError, match="partition evidence"):
+            query.bar(SYMBOL, DAY, as_of=SECOND)
+        with pytest.raises(IntegrityError, match="partition evidence"):
+            query.metric(SYMBOL, DAY, "MA5", as_of=SECOND)
+        if name == "unrelated-old":
+            continue
+        # Rebuilding the checksum does not relax the independent same-batch rules.
+        bars = rows["datax"]
+        times = dict.fromkeys(("imported_at", "parsed_at", "computed_at"), timestamp(SECOND))
+        sources = {key: item for key, item in rows.items() if item.key == "csv"}
+        new = replace(bars, processing=processing(bars, times, sources))
+        query = restored("rebound-" + name, dict(rows, datax=new))
+        with pytest.raises(IntegrityError, match="partition delivery"):
+            query.bar(SYMBOL, DAY, as_of=SECOND)
+
+
+def test_confirmed_sources_keep_the_origin_actually_retained_by_merge(trial):
+    writer, query = trial
+    writer.store.clock = lambda: FIRST
+    a, b = sample(), replace(sample(), channel="extra")
+    first = writer.publish([a, b], edition=1, expected=None).receipt
+    writer.store.clock = lambda: SECOND
+    same = writer.publish([a, b], edition=4, expected=first.reference).receipt
+    assert same.reference == first.reference and same.revisions == 0
+    a2, b2 = sample(correct=DAY), replace(sample(correct=DAY), channel="extra")
+    update = writer.publish([a2, b], edition=5, expected=first.reference).receipt
+    other = writer.publish([a2, b2], edition=6, expected=update.reference).receipt
+    for receipt, editions in (
+        (first, [1, 1]),
+        (same, [1, 1]),
+        (update, [1, 5]),
+        (other, [5, 6]),
+    ):
+        bar = query.bar(SYMBOL, DAY, as_of=SECOND, reference=receipt.reference)
+        assert bar["reasons"] == ["source_conflict"]
+        assert sorted(c["locator"]["edition"] for c in bar["candidates"]) == editions
+        assert bar["imported_at"] == timestamp(FIRST if editions == [1, 1] else SECOND)
+    assert writer.publish([a, b], edition=4, expected=None).receipt == same
+    assert writer.publish([a2, b], edition=5, expected=None).receipt == update
+    assert writer.publish([a2, b2], edition=6, expected=None).receipt == other

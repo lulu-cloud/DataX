@@ -3,6 +3,7 @@
 import io
 import json
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ from .market import WINDOWS, encode
 BASES = ("unadjusted", "forward")
 FIELDS = ("close", *WINDOWS)
 COLUMNS = ("day", *(f"{b}_{f}" for b in BASES for f in FIELDS), "detail")
-SCHEMA = 4
+SCHEMA = 5
 
 
 def definition(layout: str) -> Dataset:
@@ -52,7 +53,9 @@ def descriptor(files: list[dict]) -> str:
     )
 
 
-def processing(matrix: Delivery | Fact, times: dict[str, str]) -> str:
+def processing(
+    matrix: Delivery | Fact, times: dict[str, str], sources: Mapping[str, Delivery | Fact]
+) -> str:
     """Bind the actual materialization, even when A → B → A reuses A's bytes."""
     evidence = {
         "input_digest": digest(matrix.value.encode()),
@@ -67,13 +70,17 @@ def processing(matrix: Delivery | Fact, times: dict[str, str]) -> str:
             matrix.delivery_id,
             matrix.sequence,
             timestamp(matrix.available_at),
+            [
+                [channel, source.delivery_id, source.sequence, timestamp(source.available_at)]
+                for channel, source in sorted(sources.items())
+            ],
             evidence,
         ]
     )
     return encode({**evidence, "delivery_digest": digest(binding.encode())})
 
 
-def _processing_times(matrix: Fact) -> dict[str, str]:
+def _processing_times(matrix: Fact, sources: dict[str, Fact]) -> dict[str, str]:
     """The manifest fixes both digests and exact instants for the selected version."""
     try:
         proof = json.loads(matrix.processing)
@@ -83,12 +90,31 @@ def _processing_times(matrix: Fact) -> dict[str, str]:
         }
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise IntegrityError("missing or invalid partition processing evidence") from exc
-    if matrix.processing != processing(matrix, times):
+    if matrix.processing != processing(matrix, times, sources):
         raise IntegrityError("partition evidence disagrees with delivery, source or matrix")
     sequence = [timestamp(WINDOW_END), *times.values(), timestamp(matrix.available_at)]
     if sequence != sorted(sequence):
         raise IntegrityError("inconsistent partition processing times")
     return times
+
+
+def _check_deliveries(matrix: Fact, sources: dict[str, Fact], imported_at: str) -> None:
+    """One or more sources changed with this matrix. Others retain their old identities."""
+    batch, _, _ = matrix.delivery_id.partition("/")
+    current = False
+    if matrix.delivery_id != f"{batch}/{matrix.entity_id}/bars":
+        raise IntegrityError("invalid partition delivery identity")
+    for source in sources.values():
+        if source.sequence == matrix.sequence:
+            if source.delivery_id != f"{batch}/{matrix.entity_id}/csv" or in_utc(
+                source.available_at
+            ) != in_utc(matrix.available_at):
+                raise IntegrityError("partition delivery does not match its current inputs")
+            current = True
+        elif source.sequence > matrix.sequence or timestamp(source.available_at) > imported_at:
+            raise IntegrityError("partition delivery predates a retained input")
+    if not current:
+        raise IntegrityError("partition delivery has no corresponding input")
 
 
 def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact], dict[str, str]]:
@@ -101,7 +127,8 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact], 
     if len(matrices) != 1 or not sources or len(sources) + 1 != len(facts):
         raise IntegrityError("incomplete or ambiguous partition")
     matrix = matrices[0]
-    times = _processing_times(matrix)
+    times = _processing_times(matrix, sources)
+    _check_deliveries(matrix, sources, times["imported_at"])
     manifests = []
     for channel, source in sorted(sources.items()):
         item = json.loads(source.value)
@@ -120,11 +147,6 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact], 
         manifests.append(item)
     if matrix.value != descriptor(manifests):
         raise IntegrityError("partition does not describe these exact inputs")
-    # Unchanged sources may be older. At least one changed along with this matrix.
-    if max(s.sequence for s in sources.values()) != matrix.sequence or max(
-        in_utc(s.available_at) for s in sources.values()
-    ) != in_utc(matrix.available_at):
-        raise IntegrityError("partition delivery does not match its inputs")
     return matrix, sources, times
 
 
