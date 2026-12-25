@@ -9,15 +9,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ._objects import IntegrityError, digest
-from .catalog import Dataset, Fact, in_utc, timestamp
-from .csv_source import CALENDAR, SESSIONS, identity
+from .catalog import Dataset, Delivery, Fact, in_utc, timestamp
+from .csv_source import CALENDAR, SESSIONS, WINDOW_END, identity
 from .market import WINDOWS, encode
 
 # Keep DECIMAL spellings exact in both engines, including the rounded indicator scale.
 BASES = ("unadjusted", "forward")
 FIELDS = ("close", *WINDOWS)
 COLUMNS = ("day", *(f"{b}_{f}" for b in BASES for f in FIELDS), "detail")
-SCHEMA = 3
+SCHEMA = 4
 
 
 def definition(layout: str) -> Dataset:
@@ -52,14 +52,25 @@ def descriptor(files: list[dict]) -> str:
     )
 
 
-def processing(value: str, matrix_digest: str, times: dict[str, str]) -> str:
-    return encode(
-        {
-            "input_digest": digest(value.encode()),
-            "matrix_digest": matrix_digest,
-            **times,
-        }
+def processing(matrix: Delivery | Fact, times: dict[str, str]) -> str:
+    """Bind the actual materialization, even when A → B → A reuses A's bytes."""
+    evidence = {
+        "input_digest": digest(matrix.value.encode()),
+        "matrix_digest": matrix.raw_digest if isinstance(matrix, Fact) else digest(matrix.raw),
+        **times,
+    }
+    binding = encode(
+        [
+            matrix.source,
+            matrix.entity_id,
+            matrix.key,
+            matrix.delivery_id,
+            matrix.sequence,
+            timestamp(matrix.available_at),
+            evidence,
+        ]
     )
+    return encode({**evidence, "delivery_digest": digest(binding.encode())})
 
 
 def _processing_times(matrix: Fact) -> dict[str, str]:
@@ -72,9 +83,9 @@ def _processing_times(matrix: Fact) -> dict[str, str]:
         }
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise IntegrityError("missing or invalid partition processing evidence") from exc
-    if matrix.processing != processing(matrix.value, matrix.raw_digest, times):
-        raise IntegrityError("partition evidence disagrees with source or matrix")
-    sequence = [*times.values(), timestamp(matrix.available_at)]
+    if matrix.processing != processing(matrix, times):
+        raise IntegrityError("partition evidence disagrees with delivery, source or matrix")
+    sequence = [timestamp(WINDOW_END), *times.values(), timestamp(matrix.available_at)]
     if sequence != sorted(sequence):
         raise IntegrityError("inconsistent partition processing times")
     return times
@@ -109,10 +120,11 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact], 
         manifests.append(item)
     if matrix.value != descriptor(manifests):
         raise IntegrityError("partition does not describe these exact inputs")
-    if any(
-        in_utc(source.available_at) > in_utc(matrix.available_at) for source in sources.values()
-    ):
-        raise IntegrityError("partition predates an input")
+    # Unchanged sources may be older. At least one changed along with this matrix.
+    if max(s.sequence for s in sources.values()) != matrix.sequence or max(
+        in_utc(s.available_at) for s in sources.values()
+    ) != in_utc(matrix.available_at):
+        raise IntegrityError("partition delivery does not match its inputs")
     return matrix, sources, times
 
 

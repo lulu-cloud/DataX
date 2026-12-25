@@ -17,6 +17,7 @@ from .quality import _text
 # The two exchanges have identical closures in this window only. See docs/phase-03a.md.
 CALENDAR = "XSHG+XSHE.202509-202608.v1"
 START, END = date(2025, 9, 1), date(2026, 8, 31)
+WINDOW_END = datetime.combine(END, CLOSE, ZONE)
 _CLOSURES = (
     ("2025-10-01", "2025-10-08"),
     ("2026-01-01", "2026-01-03"),

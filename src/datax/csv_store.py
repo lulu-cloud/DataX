@@ -3,8 +3,7 @@
 import json
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from time import perf_counter
 
@@ -21,8 +20,8 @@ from .csv_partition import (
     processing,
     split_facts,
 )
-from .csv_source import END, SESSIONS, CsvInput, identity, parse
-from .market import CLOSE, ZONE, encode
+from .csv_source import SESSIONS, WINDOW_END, CsvInput, identity, parse
+from .market import encode
 from .metrics import calculate
 from .storage import Conflict, SnapshotReader, Store
 
@@ -153,7 +152,7 @@ class CsvWriter:
         prior = self._prior(expected, keys) if expected is not None else {}
 
         imported = in_utc(self.store.clock())
-        if imported < datetime.combine(END, CLOSE, ZONE):
+        if imported < WINDOW_END:
             raise ValueError("trial requires a completed calendar window")
         prepared = []
         # Confirmations must advance the observed order in Store._merge, but must
@@ -162,7 +161,7 @@ class CsvWriter:
         presence = {}
         for entity, sources in by_entity.items():
             if previous := prior.get(entity):
-                matrix, existing, _ = split_facts(sources[0].symbol, previous)
+                matrix, existing, times = split_facts(sources[0].symbol, previous)
                 if self._unchanged(sources, existing):
                     for fact in [*existing.values(), matrix]:
                         prepared.append(
@@ -172,7 +171,7 @@ class CsvWriter:
                                 fact.key,
                                 fact.value,
                                 fact.raw,
-                                fact.processing,
+                                times if fact.key == "bars" else None,
                             )
                         )
                     continue
@@ -222,13 +221,13 @@ class CsvWriter:
                 rows.append(("", *(None for _ in COLUMNS[1:-1]), encode({"issues": issues})))
                 matrix = pack(db, rows)
                 value = descriptor(manifests)
-                proof = processing(value, digest(matrix), times)
-                prepared.append(("datax", entity, "bars", value, matrix, proof))
+                prepared.append(("datax", entity, "bars", value, matrix, times))
         available = in_utc(self.store.clock())
         if computed > available:
             raise ValueError("calculation not yet available")
-        deliveries = [
-            Delivery(
+        deliveries = []
+        for channel, entity, key, value, raw, times in prepared:
+            item = Delivery(
                 channel,
                 f"{batch}/{entity}/{key}",
                 entity,
@@ -237,10 +236,10 @@ class CsvWriter:
                 value,
                 available,
                 raw,
-                proof,
             )
-            for channel, entity, key, value, raw, proof in prepared
-        ]
+            if times is not None:
+                item = replace(item, processing=processing(item, times))
+            deliveries.append(item)
         try:
             receipt = self.store.publish(
                 self.dataset, batch, deliveries, expected=expected, require_checks=True

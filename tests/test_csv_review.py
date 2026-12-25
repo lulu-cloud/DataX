@@ -1,7 +1,8 @@
-"""Phase 3A independent review counterexamples from 9d6de94, exercised on both layouts."""
+"""Phase 3A independent review counterexamples exercised on both layouts."""
 
 import csv
 import io
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -12,9 +13,11 @@ import pytest
 
 from datax.catalog import Delivery, timestamp
 from datax.csv_demo import FIRST, SECOND, SYMBOL, sample
+from datax.csv_partition import processing
 from datax.csv_query import CsvQuery
-from datax.csv_source import SESSIONS, parse
+from datax.csv_source import SESSIONS, WINDOW_END, parse
 from datax.csv_store import CsvWriter
+from datax.market import encode
 from datax.storage import Conflict, IntegrityError, SnapshotReader, Store
 
 DAY = SESSIONS[19]
@@ -46,6 +49,20 @@ def _source_version(writer):
     file = sample(correct=DAY)
     second = writer.publish([file], edition=2, expected=first.reference).receipt
     return first, file, second
+
+
+def _delivery(fact):
+    return Delivery(
+        fact.source,
+        fact.delivery_id,
+        fact.entity_id,
+        fact.key,
+        fact.sequence,
+        fact.value,
+        fact.available_at,
+        fact.raw,
+        fact.processing,
+    )
 
 
 def test_retry_cannot_report_older_valid_snapshot_even_after_racing_writer(trial, monkeypatch):
@@ -182,19 +199,7 @@ def test_preceding_matrix_with_current_descriptor_is_rejected_before_output(tria
                 proof = old.processing
             if "missing_processing" in damage:
                 proof = None
-        deliveries.append(
-            Delivery(
-                fact.source,
-                fact.delivery_id,
-                fact.entity_id,
-                fact.key,
-                fact.sequence,
-                fact.value,
-                fact.available_at,
-                raw,
-                proof,
-            )
-        )
+        deliveries.append(replace(_delivery(fact), raw=raw, processing=proof))
     target = Store(writer.store.root / "isolated", clock=lambda: SECOND)
     published = target.publish(writer.dataset, "bad-matrix", deliveries, expected=None)
     assert not any(vars(target.audit()).values())
@@ -209,6 +214,86 @@ def test_preceding_matrix_with_current_descriptor_is_rejected_before_output(tria
     ):
         with pytest.raises(IntegrityError, match="partition"):
             read_bad()
+
+
+@pytest.mark.parametrize("lag", [timedelta(0), timedelta(days=1)])
+def test_return_to_same_price_cannot_borrow_a_different_delivery_clock(trial, lag):
+    writer, query = trial
+    reader = SnapshotReader(writer.store.root, authorize=lambda *_: True)
+    now = FIRST
+    writer.store.clock = lambda: now
+    ref = None
+    releases = []
+    fields = ("imported_at", "parsed_at", "computed_at")
+    for edition, file in enumerate((sample(), sample(correct=DAY), sample()), 1):
+        now = FIRST + lag * (edition - 1)
+        ref = writer.publish([file], edition=edition, expected=ref).receipt.reference
+        data = reader.read(writer.dataset.dataset_id, reference=ref, include_raw=True)
+        releases.append({f.key: _delivery(f) for f in data.facts})
+        bar = query.bar(SYMBOL, DAY, as_of=now, reference=ref)
+        assert bar["close"] == ("21" if edition == 2 else "20")
+        assert all(bar[k] == timestamp(now) for k in fields)
+    first, current = releases[0]["bars"], releases[2]["bars"]
+    assert first.value == current.value and first.raw == current.raw
+    assert first.processing != current.processing
+
+    def reload(name, bars):
+        target = Store(writer.store.root / name, clock=lambda: now + timedelta(seconds=1))
+        items = [releases[2]["csv"], bars]
+        target.publish(writer.dataset, "reload", items, expected=None)
+        assert not any(vars(target.audit()).values())
+        return CsvQuery(target.root, layout=writer.layout, authorize=lambda *_: True)
+
+    as_of = now + timedelta(seconds=1)
+    exact = reload("exact", current).bar(SYMBOL, DAY, as_of=as_of)
+    assert exact["selected"]["locator"]["edition"] == 3
+    assert all(exact[k] == timestamp(now) for k in (*fields, "available_at"))
+    early = dict.fromkeys(fields, timestamp(WINDOW_END - timedelta(microseconds=1)))
+    edited = dict.fromkeys(fields, timestamp(now - timedelta(seconds=1)))
+    bad = {
+        "other_proof": replace(current, processing=first.processing),
+        "other_materialization": first,
+        "changed_clock": replace(
+            current, processing=encode(json.loads(current.processing) | edited)
+        ),
+        "changed_id": replace(current, delivery_id="other"),
+        "changed_sequence": replace(current, sequence=2),
+        "changed_available": replace(current, available_at=as_of),
+        "before_window": replace(current, processing=processing(current, early)),
+    }
+    for name, matrix in bad.items():
+        other = reload(name, matrix)
+        message = "partition processing times" if name == "before_window" else "partition"
+        with pytest.raises(IntegrityError, match=message):
+            other.bar(SYMBOL, DAY, as_of=as_of)
+        with pytest.raises(IntegrityError, match=message):
+            other.metric(SYMBOL, DAY, "MA5", as_of=as_of)
+
+    # A higher confirmation must leave the actual materialization untouched.
+    now = as_of
+    confirmation = writer.publish([sample()], edition=4, expected=ref)
+    assert confirmation.partitions_built == confirmation.receipt.revisions == 0
+    assert confirmation.receipt.reference == ref
+    confirmed = query.bar(SYMBOL, DAY, as_of=now)
+    assert confirmed["imported_at"] == exact["imported_at"]
+    assert confirmed["selected"]["locator"]["edition"] == 3
+
+
+def test_window_closes_at_the_exchange_instant_and_one_source_can_remain_older(trial):
+    writer, query = trial
+    now = WINDOW_END - timedelta(microseconds=1)
+    writer.store.clock = lambda: now
+    second = replace(sample(), channel="other")
+    with pytest.raises(ValueError, match="calendar window"):
+        writer.publish([sample(), second], edition=1, expected=None)
+    now = WINDOW_END
+    first = writer.publish([sample(), second], edition=1, expected=None).receipt
+    assert query.bar(SYMBOL, DAY, as_of=now)["imported_at"] == timestamp(WINDOW_END)
+    now = FIRST
+    writer.publish([sample(correct=DAY), second], edition=2, expected=first.reference)
+    result = query.bar(SYMBOL, DAY, as_of=now)
+    assert result["imported_at"] == timestamp(now)
+    assert sorted(c["locator"]["edition"] for c in result["candidates"]) == [1, 2]
 
 
 def test_bom_precedes_quoted_header_and_preserves_exact_bytes(trial):
