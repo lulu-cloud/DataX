@@ -47,6 +47,8 @@ class Delivery:
     value: str
     available_at: datetime
     raw: bytes
+    # Opaque evidence about this materialization, separate from the business value.
+    processing: str | None = None
 
     def __post_init__(self) -> None:
         require_ids(self.source, self.delivery_id, self.entity_id, self.key, self.value)
@@ -56,6 +58,8 @@ class Delivery:
             raise ValueError("invalid source sequence")
         if type(self.raw) is not bytes:
             raise ValueError("expected immutable raw bytes")
+        if self.processing is not None:
+            require_ids(self.processing)
         timestamp(self.available_at)
 
 
@@ -72,6 +76,7 @@ class Fact:
     revision: int
     raw: bytes | None
     origin_batch: str | None = None
+    processing: str | None = None
 
 
 @dataclass(frozen=True)

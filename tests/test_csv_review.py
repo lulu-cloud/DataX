@@ -5,7 +5,7 @@ import io
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -153,7 +153,17 @@ def test_valid_dst_rollback_may_have_decreasing_wall_clock(trial):
     assert result["computed_at"] == timestamp(later)
 
 
-def test_preceding_matrix_with_current_descriptor_is_rejected_before_output(trial):
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "old_matrix",
+        "old_processing",
+        "old_matrix_and_processing",
+        "missing_processing",
+        "old_matrix_missing_processing",
+    ],
+)
+def test_preceding_matrix_with_current_descriptor_is_rejected_before_output(trial, damage):
     writer, _ = trial
     first, file, second = _source_version(writer)
     source = SnapshotReader(writer.store.root, authorize=lambda *_: True)
@@ -161,20 +171,30 @@ def test_preceding_matrix_with_current_descriptor_is_rejected_before_output(tria
     def read(ref):
         return source.read(first.dataset_id, reference=ref, include_raw=True)
 
-    old = next(f.raw for f in read(first.reference).facts if f.key == "bars")
-    deliveries = [
-        Delivery(
-            f.source,
-            f.delivery_id,
-            f.entity_id,
-            f.key,
-            f.sequence,
-            f.value,
-            f.available_at,
-            old if f.key == "bars" else f.raw,
+    old = next(f for f in read(first.reference).facts if f.key == "bars")
+    deliveries = []
+    for fact in read(second.reference).facts:
+        raw, proof = fact.raw, fact.processing
+        if fact.key == "bars":
+            if "old_matrix" in damage:
+                raw = old.raw
+            if damage in ("old_processing", "old_matrix_and_processing"):
+                proof = old.processing
+            if "missing_processing" in damage:
+                proof = None
+        deliveries.append(
+            Delivery(
+                fact.source,
+                fact.delivery_id,
+                fact.entity_id,
+                fact.key,
+                fact.sequence,
+                fact.value,
+                fact.available_at,
+                raw,
+                proof,
+            )
         )
-        for f in read(second.reference).facts
-    ]
     target = Store(writer.store.root / "isolated", clock=lambda: SECOND)
     published = target.publish(writer.dataset, "bad-matrix", deliveries, expected=None)
     assert not any(vars(target.audit()).values())
@@ -277,3 +297,101 @@ def test_new_csv_cannot_fall_back_to_unchecked_legacy_metadata(trial):
         writer.publish([sample()], edition=1, expected=None)
     with pytest.raises(IntegrityError, match="missing batch check"):
         writer.publish([sample(correct=DAY)], edition=2, expected=first.reference)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "lag", [timedelta(0), timedelta(microseconds=1), timedelta(seconds=10)]
+)
+def test_unrelated_quarantined_input_retries_with_any_processing_clock(trial, reverse, lag):
+    writer, query = trial
+    now = FIRST
+    writer.store.clock = lambda: now
+    a, b = ("009901.SZ", SYMBOL) if reverse else (SYMBOL, "009901.SZ")
+    accepted = writer.publish([sample(b)], edition=4, expected=None).receipt
+    batch = [sample(a), sample(b, correct=DAY)]
+    if reverse:
+        batch.reverse()
+    rejected = writer.publish(batch, edition=3, expected=accepted.reference).receipt
+    assert rejected.quarantine == "out_of_order"
+    assert not rejected.revisions and rejected.reference is None
+    with pytest.raises(LookupError):
+        query.bar(a, DAY, as_of=now)
+    assert query.bar(b, DAY, as_of=now)["close"] == "20"
+    now += lag
+    single = writer.publish([sample(a)], edition=3, expected=accepted.reference).receipt
+    assert single.revisions == 2 and not single.quarantine
+    result = query.bar(a, DAY, as_of=now)
+    assert result["imported_at"] == timestamp(now)
+    assert result["selected"]["locator"]["edition"] == 3
+    assert query.metric(a, DAY, "MA5", as_of=now)["value"] == "18.00000000"
+    assert query.bar(b, DAY, as_of=now)["selected"]["locator"]["edition"] == 4
+    assert (
+        writer.publish(list(reversed(batch)), edition=3, expected=single.reference).receipt
+        == rejected
+    )
+    assert writer.publish([sample(a)], edition=3, expected=None).receipt == single
+    changed = writer.publish(
+        [sample(a, correct=DAY)], edition=3, expected=single.reference
+    ).receipt
+    assert changed.quarantine == "sequence_conflict"
+    assert query.bar(a, DAY, as_of=now)["close"] == "20"
+
+
+def test_disputed_edition_is_not_resolved_by_reprocessing(trial):
+    writer, query = trial
+    other = "009901.SZ"
+    writer.store.clock = lambda: FIRST
+    first = writer.publish([sample(other)], edition=4, expected=None).receipt
+    both = writer.publish(
+        [sample(other), sample()], edition=3, expected=first.reference
+    ).receipt
+    assert both.quarantine == "out_of_order"
+    writer.store.clock = lambda: SECOND
+    for candidate in (sample(correct=DAY), sample()):
+        result = writer.publish([candidate], edition=3, expected=first.reference).receipt
+        assert result.quarantine == "sequence_conflict"
+    with pytest.raises(LookupError):
+        query.series(SYMBOL, "close", as_of=SECOND)
+    repaired = writer.publish(
+        [sample(correct=DAY)], edition=4, expected=first.reference
+    ).receipt
+    assert repaired.revisions == 2 and query.bar(SYMBOL, DAY, as_of=SECOND)["close"] == "21"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_first_projection_on_a_confirmation_needs_no_plan_in_prior_snapshot(tmp_path, legacy):
+    from datax.catalog import Dataset
+    from datax.storage import Projection
+
+    dataset = Dataset("generic", "entity/day", 1, "CNY", "trial", True)
+    x = Delivery("vendor", "x", "S", "day", 1, "20", FIRST, b"20")
+    y = replace(x, delivery_id="y", sequence=2)
+    z = replace(x, delivery_id="z", sequence=3, value="21", raw=b"21")
+    plan = Projection("generic.v1", FIRST, lambda _: "{}")
+    store = Store(tmp_path, clock=lambda: FIRST)
+    first = store.publish(dataset, "x", [x], expected=None)
+    same = store.publish(dataset, "y", [y], expected=first.reference, projection=plan)
+    assert not same.revisions and same.reference == first.reference
+    if legacy:
+        # The accepted DTX2 layout had no checks table and no processing field.
+        with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+            db.execute("DROP TABLE batch_checks")
+            assert all(
+                '"processing"' not in row[0]
+                for row in db.execute("SELECT payload FROM observations")
+            )
+            db.commit()
+    reopened = Store(tmp_path, clock=lambda: SECOND)
+    assert reopened.receipt(dataset.dataset_id, "y") == same
+    assert reopened.publish(dataset, "y", [y], expected=None, projection=plan) == same
+    with pytest.raises(Conflict, match="batch ID"):
+        reopened.publish(
+            dataset, "y", [y], expected=None, projection=replace(plan, computed_at=SECOND)
+        )
+    corrected = reopened.publish(dataset, "z", [z], expected=first.reference)
+    assert corrected.revisions == 1
+    assert reopened.receipt(dataset.dataset_id, "y") == same
+    reader = SnapshotReader(tmp_path, authorize=lambda *_: True)
+    assert reader.read(dataset.dataset_id, reference=first.reference).facts[0].value == "20"
+    assert reader.latest(dataset.dataset_id).facts[0].value == "21"

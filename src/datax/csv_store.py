@@ -18,6 +18,7 @@ from .csv_partition import (
     descriptor,
     engine,
     pack,
+    processing,
     split_facts,
 )
 from .csv_source import END, SESSIONS, CsvInput, identity, parse
@@ -123,7 +124,7 @@ class CsvWriter:
             for entity, files in by_entity.items():
                 if not saved.get(entity):
                     raise IntegrityError("receipt missing input entity")
-                _, sources = split_facts(files[0].symbol, saved[entity])
+                _, sources, _ = split_facts(files[0].symbol, saved[entity])
                 if not self._unchanged(files, sources):
                     raise IntegrityError("receipt belongs to other CSV inputs")
         return receipt
@@ -161,10 +162,19 @@ class CsvWriter:
         presence = {}
         for entity, sources in by_entity.items():
             if previous := prior.get(entity):
-                matrix, existing = split_facts(sources[0].symbol, previous)
+                matrix, existing, _ = split_facts(sources[0].symbol, previous)
                 if self._unchanged(sources, existing):
                     for fact in [*existing.values(), matrix]:
-                        prepared.append((fact.source, entity, fact.key, fact.value, fact.raw))
+                        prepared.append(
+                            (
+                                fact.source,
+                                entity,
+                                fact.key,
+                                fact.value,
+                                fact.raw,
+                                fact.processing,
+                            )
+                        )
                     continue
                 for channel, fact in existing.items():
                     presence[entity, channel] = json.loads(fact.value)["session_presence"]
@@ -189,7 +199,7 @@ class CsvWriter:
                         file.manifest(), archive_digest=digest(raw), session_presence=present
                     )
                     manifests.append(manifest)
-                    prepared.append((file.channel, entity, "csv", encode(manifest), raw))
+                    prepared.append((file.channel, entity, "csv", encode(manifest), raw, None))
                     for bar in bars:
                         if bar["day"] in SESSIONS:
                             groups[bar["day"]].append(bar)
@@ -204,24 +214,32 @@ class CsvWriter:
                 computed = in_utc(self.store.clock())
                 if not imported <= parsed <= computed:
                     raise ValueError("processing clock moved backwards")
-                meta = {
+                times = {
                     "imported_at": timestamp(imported),
                     "parsed_at": timestamp(parsed),
                     "computed_at": timestamp(computed),
-                    "issues": issues,
                 }
-                rows.append(("", *(None for _ in COLUMNS[1:-1]), encode(meta)))
+                rows.append(("", *(None for _ in COLUMNS[1:-1]), encode({"issues": issues})))
                 matrix = pack(db, rows)
-                value = descriptor(manifests, matrix_digest=digest(matrix))
-                prepared.append(("datax", entity, "bars", value, matrix))
+                value = descriptor(manifests)
+                proof = processing(value, digest(matrix), times)
+                prepared.append(("datax", entity, "bars", value, matrix, proof))
         available = in_utc(self.store.clock())
         if computed > available:
             raise ValueError("calculation not yet available")
         deliveries = [
             Delivery(
-                channel, f"{batch}/{entity}/{key}", entity, key, edition, value, available, raw
+                channel,
+                f"{batch}/{entity}/{key}",
+                entity,
+                key,
+                edition,
+                value,
+                available,
+                raw,
+                proof,
             )
-            for channel, entity, key, value, raw in prepared
+            for channel, entity, key, value, raw, proof in prepared
         ]
         try:
             receipt = self.store.publish(

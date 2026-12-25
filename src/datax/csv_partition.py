@@ -4,11 +4,12 @@ import io
 import json
 import sqlite3
 from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ._objects import IntegrityError
-from .catalog import Dataset, Fact, in_utc
+from ._objects import IntegrityError, digest
+from .catalog import Dataset, Fact, in_utc, timestamp
 from .csv_source import CALENDAR, SESSIONS, identity
 from .market import WINDOWS, encode
 
@@ -16,9 +17,7 @@ from .market import WINDOWS, encode
 BASES = ("unadjusted", "forward")
 FIELDS = ("close", *WINDOWS)
 COLUMNS = ("day", *(f"{b}_{f}" for b in BASES for f in FIELDS), "detail")
-
-
-SCHEMA = 2
+SCHEMA = 3
 
 
 def definition(layout: str) -> Dataset:
@@ -34,11 +33,11 @@ def definition(layout: str) -> Dataset:
     )
 
 
-def descriptor(files: list[dict], *, matrix_digest: str | None = None) -> str:
+def descriptor(files: list[dict]) -> str:
+    """Stable source identity and rules. Exclude processing time and encoding details."""
     return encode(
         {
             "schema": SCHEMA,
-            "matrix_digest": matrix_digest,
             "calendar": CALENDAR,
             "files": files,
             "selection": "unique_per_session.v1",
@@ -53,7 +52,35 @@ def descriptor(files: list[dict], *, matrix_digest: str | None = None) -> str:
     )
 
 
-def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact]]:
+def processing(value: str, matrix_digest: str, times: dict[str, str]) -> str:
+    return encode(
+        {
+            "input_digest": digest(value.encode()),
+            "matrix_digest": matrix_digest,
+            **times,
+        }
+    )
+
+
+def _processing_times(matrix: Fact) -> dict[str, str]:
+    """The manifest fixes both digests and exact instants for the selected version."""
+    try:
+        proof = json.loads(matrix.processing)
+        times = {
+            key: timestamp(datetime.fromisoformat(proof[key]))
+            for key in ("imported_at", "parsed_at", "computed_at")
+        }
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise IntegrityError("missing or invalid partition processing evidence") from exc
+    if matrix.processing != processing(matrix.value, matrix.raw_digest, times):
+        raise IntegrityError("partition evidence disagrees with source or matrix")
+    sequence = [*times.values(), timestamp(matrix.available_at)]
+    if sequence != sorted(sequence):
+        raise IntegrityError("inconsistent partition processing times")
+    return times
+
+
+def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact], dict[str, str]]:
     """Cross-check complete source identity before decoding or reusing published bytes."""
     entity = identity(symbol)
     matrices = [f for f in facts if f.key == "bars" and f.source == "datax"]
@@ -63,6 +90,7 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact]]:
     if len(matrices) != 1 or not sources or len(sources) + 1 != len(facts):
         raise IntegrityError("incomplete or ambiguous partition")
     matrix = matrices[0]
+    times = _processing_times(matrix)
     manifests = []
     for channel, source in sorted(sources.items()):
         item = json.loads(source.value)
@@ -71,16 +99,21 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact]]:
             or item["file"] != f"{symbol}_daily.csv"
             or item["channel"] != channel
             or item["archive_digest"] != source.raw_digest
+            or source.processing is not None
+            or any(
+                item[t] is not None and item[t] > times["imported_at"]
+                for t in ("source_published_at", "first_seen_at", "fetched_at")
+            )
         ):
             raise IntegrityError("wrong input identity")
         manifests.append(item)
-    if matrix.value != descriptor(manifests, matrix_digest=matrix.raw_digest):
+    if matrix.value != descriptor(manifests):
         raise IntegrityError("partition does not describe these exact inputs")
     if any(
         in_utc(source.available_at) > in_utc(matrix.available_at) for source in sources.values()
     ):
         raise IntegrityError("partition predates an input")
-    return matrix, sources
+    return matrix, sources, times
 
 
 @contextmanager

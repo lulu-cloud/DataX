@@ -1,6 +1,7 @@
 """Local, single-writer publication. Readers never initialize a store or repair files."""
 
 import json
+import re
 import sqlite3
 import stat
 from collections import Counter
@@ -197,6 +198,9 @@ def _encode(data: object) -> str:
 
 def _record(item: Delivery) -> dict:
     fields = asdict(item)
+    # Preserve byte-for-byte identity for earlier DTX2 requests without processing evidence.
+    if item.processing is None:
+        fields.pop("processing")
     fields["raw_digest"] = digest(fields.pop("raw"))
     fields["available_at"] = timestamp(item.available_at)
     return fields
@@ -486,7 +490,6 @@ def _verify_batch(
     if revisions != row["revisions"]:
         raise IntegrityError("wrong receipt revision count")
     inputs = [declared, records]
-    body = {}
     if row["quarantine"] is not None:
         if (
             row["reference"] is not None
@@ -548,12 +551,11 @@ def _verify_batch(
             raise IntegrityError("receipt metadata changed")
         inputs[2:] = params
     if row["request"] != digest(_encode(inputs).encode()):
-        # Original DTX2 has no plan metadata for a projected quarantine (which
-        # can precede the first snapshot) or a projected same-value confirmation.
-        # Such legacy rows retain structural checks plus caller digest on retry.
-        legacy = (
-            not check and not revisions and (row["quarantine"] is not None or "plan" in body)
-        )
+        # An old DTX2 no-change receipt may have introduced its own projection
+        # for the first time. The earlier manifest it points to cannot attest
+        # to those arguments. Require the caller digest on Store.publish retry.
+        # New checks and CSV v3 never take this compatibility branch.
+        legacy = not check and not revisions and re.fullmatch("[0-9a-f]{64}", row["request"])
         if not legacy:
             raise IntegrityError("batch request disagrees with observations")
     return _receipt(row)

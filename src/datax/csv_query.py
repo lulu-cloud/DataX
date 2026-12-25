@@ -32,6 +32,7 @@ class _Partition:
     matrix: Fact
     sources: dict[str, Fact]
     data: bytes
+    times: dict[str, str]
 
     @property
     def simulated(self) -> bool:
@@ -67,13 +68,13 @@ class _Partition:
 
 
 def _partition(root: Path, snapshot: Snapshot, symbol: str, facts: list[Fact]) -> _Partition:
-    matrix, sources = split_facts(symbol, facts)
+    matrix, sources, times = split_facts(symbol, facts)
     # The general reader does not release raw bytes to fact-only callers. Load
     # just the derived object privately, checking the bytes actually being decoded.
     data = (
         matrix.raw if matrix.raw is not None else verified(root / "objects", matrix.raw_digest)
     )
-    return _Partition(snapshot, matrix, sources, data)
+    return _Partition(snapshot, matrix, sources, data, times)
 
 
 class CsvQuery:
@@ -169,10 +170,9 @@ class CsvQuery:
         columns = ("day", _column("close", basis), _column(field, basis), "detail")
         with engine(self.layout) as db:
             header, *rows = scan(db, part.data, columns, start, day)
-        meta = json.loads(header[-1])
-        issues = meta.pop("issues")
+        issues = json.loads(header[-1])["issues"]
         common = {
-            **meta,
+            **part.times,
             "snapshot": part.snapshot.reference,
             "simulated": part.simulated,
             "retrospective_only": basis == "forward",
