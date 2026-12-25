@@ -5,7 +5,7 @@ from copy import deepcopy
 from datetime import datetime
 
 from .catalog import Snapshot, timestamp
-from .market import DAILY, NOTICE, RETRO, close_at, definitions, instrument
+from .market import DAILY, NOTICE, RETRO, close_at, daily_index, definitions, instrument
 from .storage import IntegrityError, SnapshotReader
 
 
@@ -31,7 +31,7 @@ class DailyView:
         self.as_of = as_of
         self.mode = mode
         self._body = body
-        self._facts = {(f.entity_id, f.key): f for f in source.facts}
+        self._facts = daily_index(source.facts)
 
     def bar(self, entity_id: str, day: str) -> dict:
         instrument(entity_id)
@@ -42,7 +42,7 @@ class DailyView:
         if not fact:
             return {
                 "expected_on": day,
-                "flags": ["missing"],
+                "flags": ["source_conflict" if (entity_id, day) in self._facts else "missing"],
                 "close": None,
                 "strict_close": None,
             }
@@ -155,14 +155,28 @@ class MarketQuery:
         )
         return DailyView(run, source, body, body["mode"], as_of)
 
-    def expand(self, reference: str, entity_id: str, day: str, *, as_of: datetime) -> bytes:
+    def expand(
+        self,
+        reference: str,
+        entity_id: str,
+        day: str,
+        *,
+        as_of: datetime,
+        source: str | None = None,
+    ) -> bytes:
         timestamp(as_of)
         snapshot = self.reader.read(
             DAILY.dataset_id, reference=reference, as_of=as_of, include_raw=True
         )
-        for fact in snapshot.facts:
-            if (fact.entity_id, fact.key) == (entity_id, day) and fact.raw is not None:
-                return fact.raw
+        matches = daily_index(
+            tuple(f for f in snapshot.facts if source is None or f.source == source)
+        )
+        key = entity_id, day
+        if key in matches and matches[key] is None:
+            raise LookupError("source_conflict: specify a source to inspect a candidate")
+        fact = matches.get(key)
+        if fact and fact.raw is not None:
+            return fact.raw
         raise LookupError("source row not found")
 
     def notice(

@@ -5,13 +5,11 @@ from datetime import datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 
 from .catalog import Fact, timestamp
-from .market import DAYS, UNIVERSE, close_at, definitions, encode
-
-WINDOWS = {"MA5": 5, "MA20": 20, "RETURN5": 6}
+from .market import DAYS, UNIVERSE, WINDOWS, close_at, daily_index, definitions, encode
 
 
 def calculate(name: str, closes: tuple[Decimal, ...]) -> Decimal:
-    """Evaluate one already selected, complete window of positive, unadjusted closes."""
+    """Evaluate one already selected, complete window of positive, same-basis closes."""
     if len(closes) != WINDOWS[name] or any(not p.is_finite() or p <= 0 for p in closes):
         raise ValueError("a complete window of positive prices is required")
     with localcontext(Context(prec=40, rounding=ROUND_HALF_EVEN)):
@@ -58,11 +56,14 @@ def compute(facts: tuple[Fact, ...], computed_at: datetime, *, through: datetime
         raise ValueError("calculation predates inputs")
     sessions = [day for day in DAYS if close_at(day) <= through]
     results = {}
+    index = daily_index(facts)
     for item in UNIVERSE:
         bars = {
-            f.key: (f.revision, json.loads(f.value))
-            for f in facts
-            if f.entity_id == item.entity_id
+            day: (f.revision, json.loads(f.value))
+            if f
+            else (None, {"flags": ["source_conflict"]})
+            for (entity, day), f in index.items()
+            if entity == item.entity_id
         }
         results[item.entity_id] = {
             day: {

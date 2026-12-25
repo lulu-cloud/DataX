@@ -604,8 +604,16 @@ class SnapshotReader:
         return self._read(dataset_id, reference, as_of, include_raw)
 
     def _read(
-        self, dataset_id: str, reference: str | None, as_of: datetime | None, include_raw: bool
+        self,
+        dataset_id: str,
+        reference: str | None,
+        as_of: datetime | None,
+        include_raw: bool,
+        *,
+        entities: frozenset[str] | None = None,
     ) -> Snapshot:
+        # Partition readers only expose a selected subset. Existing full reads
+        # continue to verify every object in their snapshot.
         require_ids(dataset_id)
         if type(include_raw) is not bool:
             raise ValueError("include_raw must be a boolean")
@@ -629,6 +637,8 @@ class SnapshotReader:
         for item in body["facts"]:
             if item["available_at"] > ready:
                 raise IntegrityError("fact unavailable at publication")
+            if entities is not None and item["entity_id"] not in entities:
+                continue
             name = item["raw_digest"]
             if name not in objects:
                 raw = _objects.verified(self.root / "objects", name)

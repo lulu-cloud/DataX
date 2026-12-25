@@ -8,6 +8,8 @@ dependencies = ["pydantic>=2.10,<3"]
 
 [dependency-groups]
 dev = [
+    "duckdb>=1.5.5,<2",
+    "fsspec>=2025.2,<2027",
     "pytest>=8,<10",
     "ruff>=0.11,<1",
 ]

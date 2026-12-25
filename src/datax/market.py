@@ -4,8 +4,9 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
-from .catalog import Dataset
+from .catalog import Dataset, Fact
 
+WINDOWS = {"MA5": 5, "MA20": 20, "RETURN5": 6}
 SCOPE = "synthetic-research"
 DAILY = Dataset("demo.daily", "instrument/session", 1, "CNY|point,share,CNY", SCOPE, True)
 RETRO = Dataset("demo.recompute", "calculation", 1, DAILY.unit, SCOPE, True)
@@ -70,3 +71,12 @@ def definitions() -> dict:
 
 def encode(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def daily_index(facts: tuple[Fact, ...]) -> dict[tuple[str, str], Fact | None]:
+    """The synthetic contract has no source ranking. Keep disputed keys as gaps."""
+    result = {}
+    for fact in facts:
+        key = fact.entity_id, fact.key
+        result[key] = fact if key not in result else None
+    return result

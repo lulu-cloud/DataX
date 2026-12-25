@@ -4,7 +4,21 @@ DataX 是独立的数据与指标平台，首个目标领域是股票市场。�
 
 例如，今天缺少收盘价，数据源只返回几个月前的前收。DataX 应标明观测日期和回退原因，严格查询不能把这个价格当作今天的收盘。之后补齐数据，昨天的研究引用仍应指向原来的版本。
 
-**[Phase 1 已验收](docs/reviews/phase-01.md)。[Phase 2](docs/phase-02.md) 可以离线演示股票日线更正、指标计算和历史回放。** 全部使用合成输入。真实行情、通用指标引擎、统一查询服务和消费方接入留待后续。评审状态见[当前进度](docs/STATUS.md)。
+**[Phase 2 已由负责人验收](docs/reviews/phase-02.md)。[Phase 3A](docs/phase-03a.md) 已用只读历史 CSV 验证沪深股票日线接入、按证券分区、历史查询及原始行定位。** 本仓库只包含合成样例。正式评审与剩余限制见[当前进度](docs/STATUS.md)。
+
+## 从磁盘 CSV 到原始行回放
+
+在仓库根目录使用 Python 3.12 和 uv 0.11.32。命令均为合成数据，退出后自动清理。
+
+```sh
+uv run --locked python -m datax.csv_demo
+uv run --locked python -m datax.csv_demo --symbol 009901.SZ --day 2025-09-26 --metric MA20 --layout parquet
+uv run --locked python examples/benchmark.py --sizes 2
+```
+
+第一条命令将示例中的 12 手换算为 1,200 股，展示收盘从 20 元到 21 元怎样改变 MA5，再按首次发布的截止时间找回旧指标及原行。第二条用 Parquet 与 DuckDB 查看同一类更正。第三条在两个独立目录对比 SQLite 和 Parquet，核对两个版本的全部已保存结果。默认使用 SQLite，Parquet 试验需要开发依赖。
+
+[真实样本与资源实测](docs/phase-03a.md)单列。30 只股票中没有可用于严格未复权指标的价格。前复权序列仅限导入后的价格探索，未知复权不会被自动补齐。
 
 ## 先看收盘价更正如何影响均线
 
@@ -30,7 +44,7 @@ uv run --locked pytest -q
 uv run --locked python examples/contracts.py --check
 ```
 
-首次同步需要下载依赖。测试使用本机临时目录、SQLite 和合成样本，无需密钥或外部服务。CI 以非编辑模式安装。`datax.config.load_settings()` 读取可选变量 `DATAX_LOG_LEVEL`，默认 `INFO`。不自动加载 .env 或修改宿主日志配置。
+首次同步需要下载依赖。测试使用本机临时目录、SQLite、Parquet、DuckDB 和合成样本，无需密钥或外部服务。CI 以非编辑模式安装。`datax.config.load_settings()` 读取可选变量 `DATAX_LOG_LEVEL`，默认 `INFO`。不自动加载 .env 或修改宿主日志配置。
 
 ## 发布和重读一个合成快照
 
@@ -64,6 +78,6 @@ with TemporaryDirectory() as folder:
 
 - [当前进度与待确认事项](docs/STATUS.md) · [协作和独立评审要求](AGENTS.md)
 - [总体架构与引用契约](docs/ARCHITECTURE.md) · [架构决策记录](docs/adr/README.md)
-- [阶段路线与合成样本验收](docs/ROADMAP.md)
+- [阶段路线与验收范围](docs/ROADMAP.md)
 
 AgentX、量化工具、分析程序和独立评测程序各自决定怎样使用数据。DataX 无需安装任何消费方包，不参与研究决策、交易或绩效排名。
