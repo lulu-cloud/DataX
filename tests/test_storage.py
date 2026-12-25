@@ -1,16 +1,19 @@
 """Synthetic identity, versioning, time and read-boundary checks."""
 
+import json
 import socket
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
+from hashlib import sha256
+from itertools import permutations
 from pathlib import Path
 
 import pytest
 
-from datax.catalog import Dataset, Delivery
-from datax.storage import Conflict, SnapshotReader, StorageError, Store
+from datax.catalog import Dataset, Delivery, timestamp
+from datax.storage import Conflict, IntegrityError, SnapshotReader, StorageError, Store
 
 PUBLISHED = datetime(2025, 3, 3, 10, tzinfo=UTC)
 AVAILABLE = PUBLISHED - timedelta(hours=1)
@@ -388,3 +391,81 @@ def test_confirmed_order_prevents_backdating_even_without_a_new_snapshot(store, 
     other = replace(DATASET, dataset_id="other")
     assert reversed_clock.publish(other, "next", [B], expected=None).revisions == 1
     assert store.publish(DATASET, "next", [B], expected=first.reference).revisions == 1
+
+
+def test_a_chain_with_a_backdated_publication_cannot_supply_the_head(store, reader):
+    first = store.publish(DATASET, "first", [A], expected=None)
+    second = store.publish(DATASET, "second", [B], expected=first.reference)
+    # Simulate two individually well-formed publications with conflicting clock order.
+    earlier = PUBLISHED - timedelta(minutes=1)
+    with closing(sqlite3.connect(store.root / "catalog.sqlite3")) as db:
+        raw = db.execute(
+            "SELECT manifest FROM snapshots WHERE reference=?", (second.reference,)
+        ).fetchone()[0]
+        body = json.loads(raw)
+        body["published_at"] = timestamp(earlier)
+        manifest = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        reference = sha256(manifest.encode()).hexdigest()
+        db.execute(
+            "UPDATE snapshots SET reference=?,manifest=? WHERE reference=?",
+            (reference, manifest, second.reference),
+        )
+        db.execute(
+            "UPDATE batches SET reference=?,recorded_at=? WHERE reference=?",
+            (reference, timestamp(earlier), second.reference),
+        )
+        db.commit()
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    assert reader.read("sample", reference=reference).published_at == earlier
+    with pytest.raises(IntegrityError, match="publication time"):
+        reader.as_of("sample", PUBLISHED)
+    with pytest.raises(IntegrityError, match="publication time"):
+        reader.latest("sample")
+
+
+@pytest.mark.parametrize("same_clock", [True, False])
+@pytest.mark.parametrize("confirmation", [True, False])
+def test_only_one_of_24_orders_can_be_read_or_extended(store, reader, same_clock, confirmation):
+    now = PUBLISHED
+    store.clock = lambda: now
+    refs = {}
+    parent = None
+    for n, label in enumerate("ABCD", 1):
+        now = PUBLISHED if same_clock else PUBLISHED + timedelta(minutes=n)
+        item = replace(A, delivery_id=label, sequence=n, value=label, raw=label.encode())
+        parent = store.publish(DATASET, label, [item], expected=parent).reference
+        refs[label] = parent
+    if confirmation:
+        confirmed = replace(item, delivery_id="same", sequence=5)
+        receipt = store.publish(DATASET, "confirmation", [confirmed], expected=parent)
+        assert receipt.revisions == 0 and receipt.reference == refs["D"]
+
+    def set_positions(order):
+        with closing(sqlite3.connect(store.root / "catalog.sqlite3")) as db:
+            db.execute("UPDATE snapshots SET position=-position")
+            db.executemany(
+                "UPDATE snapshots SET position=? WHERE reference=?",
+                [(i, refs[key]) for i, key in enumerate(order, 1)],
+            )
+            db.commit()
+
+    other = replace(A, delivery_id="other", entity_id="other")
+    for order in permutations("ABCD"):
+        if order == tuple("ABCD"):
+            continue
+        set_positions(order)
+        with pytest.raises(IntegrityError, match="snapshot order"):
+            reader.as_of("sample", now)
+        with pytest.raises(IntegrityError, match="snapshot order"):
+            reader.latest("sample")
+        with pytest.raises(IntegrityError, match="snapshot order"):
+            store.publish(DATASET, "attempt", [other], expected=refs[order[-1]])
+        assert store.receipt("sample", "attempt") is None
+        exact = reader.read("sample", reference=refs["D"], as_of=now)
+        assert exact.facts[0].value == "D"
+
+    set_positions("ABCD")
+    assert (
+        reader.as_of("sample", now).reference == reader.latest("sample").reference == refs["D"]
+    )
+    assert store.publish(DATASET, "attempt", [other], expected=refs["D"]).revisions == 1

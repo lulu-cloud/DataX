@@ -236,7 +236,7 @@ def _manifest(
     *,
     cutoff: str | None = None,
 ) -> tuple[str | None, dict]:
-    query = "SELECT position, reference, manifest FROM snapshots WHERE dataset_id = ?"
+    query = "SELECT reference, manifest FROM snapshots WHERE dataset_id = ?"
     if reference is not None:
         row = db.execute(query + " AND reference = ?", (dataset_id, reference)).fetchone()
         if not row:
@@ -252,20 +252,22 @@ def _manifest(
     ).fetchone():
         raise IntegrityError("missing publication manifest")
 
-    # Check every newer candidate before skipping it. Filtering on a mutable receipt
-    # could silently move an already published correction beyond the cutoff.
-    for row in db.execute(query + " ORDER BY position DESC", (dataset_id,)):
+    # A moved segment may leave the last pair intact. Verify the entire chain in
+    # commit order before exposing the selected version or using it as a write parent.
+    previous = None
+    published = ""
+    selected = None, {}
+    for row in db.execute(query + " ORDER BY position", (dataset_id,)):
         body = _verified_manifest(db, dataset_id, row)
-        previous = db.execute(
-            """SELECT reference FROM snapshots WHERE dataset_id = ? AND position < ?
-               ORDER BY position DESC LIMIT 1""",
-            (dataset_id, row["position"]),
-        ).fetchone()
-        if body["previous"] != (previous["reference"] if previous else None):
+        if body["previous"] != previous:
             raise IntegrityError("inconsistent snapshot order")
-        if cutoff is None or body["published_at"] <= cutoff:
-            return row["reference"], body
-    return None, {}
+        if body["published_at"] < published:
+            raise IntegrityError("inconsistent publication time")
+        previous = row["reference"]
+        published = body["published_at"]
+        if cutoff is None or published <= cutoff:
+            selected = previous, body
+    return selected
 
 
 def _register(db: sqlite3.Connection, dataset: Dataset, previous: dict) -> None:

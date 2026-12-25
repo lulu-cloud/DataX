@@ -517,3 +517,61 @@ def test_returned_metrics_are_detached_from_the_frozen_view(case):
     result["definition"]["parameters"]["window"] = 99
     again = case.corrected.metric("S1", DAY, "MA5")
     assert len(again["inputs"]) == again["definition"]["parameters"]["window"] == 5
+
+
+@pytest.mark.parametrize("same_clock", [False, True])
+@pytest.mark.parametrize("move", ["last_to_first", "whole_segment"])
+def test_reordered_history_cannot_supply_a_stale_read_or_write_parent(
+    tmp_path, same_clock, move
+):
+    now = FIRST
+    store = Store(tmp_path, clock=lambda: now)
+    query = MarketQuery(reader(tmp_path))
+    refs = []
+    size = 3 if move == "last_to_first" else 5
+    for n in range(1, size + 1):
+        now = FIRST if same_clock else FIRST + timedelta(minutes=n)
+        changed = sample_row("S1", 20, sequence=n, close=19 + n, received_at=now)
+        rows = [sample_row("S1", i) for i in range(1, 20)] if n == 1 else []
+        result = publish_daily(
+            store,
+            str(n),
+            [*rows, changed],
+            expected=refs[-1] if refs else None,
+            computed_at=now,
+        )
+        refs.append(result.reference)
+    assert query.as_of(now).snapshot.reference == refs[-1]
+    assert query.reader.latest(DAILY.dataset_id).reference == refs[-1]
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
+        if move == "last_to_first":
+            # C, A, B. The two newest positions still agree that A precedes B.
+            db.execute("UPDATE snapshots SET position=0 WHERE position=3")
+            wrong = refs[1]
+        else:
+            # A, D, E, B, C. Both the starting position and last pair look legitimate.
+            db.execute("UPDATE snapshots SET position=position+10 WHERE position IN (2,3)")
+            wrong = refs[2]
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+    for index, ref in enumerate(refs):
+        exact = query.replay(ref, as_of=now)
+        assert exact.bar("S1", DAY)["strict_close"] == str(20 + index)
+        assert exact.metric("S1", DAY, "MA20")["value"] == f"{10.5 + index / 20:.8f}"
+    with pytest.raises(IntegrityError, match="snapshot order"):
+        query.as_of(now)
+    with pytest.raises(IntegrityError, match="snapshot order"):
+        query.reader.latest(DAILY.dataset_id)
+    before = set(store.objects.iterdir())
+    with pytest.raises(IntegrityError, match="snapshot order"):
+        publish_daily(
+            store,
+            "other-stock",
+            [sample_row("S2", 20)],
+            expected=wrong,
+            computed_at=now,
+        )
+    assert store.receipt(DAILY.dataset_id, "other-stock") is None
+    assert set(store.objects.iterdir()) == before
