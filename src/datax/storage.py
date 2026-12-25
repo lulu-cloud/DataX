@@ -398,6 +398,167 @@ def _batch(db: sqlite3.Connection, dataset_id: str, batch_id: str) -> sqlite3.Ro
     ).fetchone()
 
 
+def _record_check(
+    db: sqlite3.Connection, name: str, batch: str, params: list, revisions: list[int | None]
+) -> None:
+    # Preserve the DTX2 request digest and existing tables for older readers. Store
+    # optional projection arguments even if a batch never publishes a manifest.
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS batch_checks (
+            dataset_id TEXT, batch_id TEXT, projection TEXT NOT NULL, checksum TEXT NOT NULL,
+            PRIMARY KEY (dataset_id, batch_id)) WITHOUT ROWID"""
+    )
+    row = _batch(db, name, batch)
+    checksum = digest(_encode([dict(row), params, revisions]).encode())
+    db.execute(
+        "INSERT INTO batch_checks VALUES (?, ?, ?, ?)", (name, batch, _encode(params), checksum)
+    )
+
+
+def _has_checks(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='batch_checks'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _checked_batch(
+    db: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    require_checks: bool,
+    objects: Path | None = None,
+) -> Receipt:
+    try:
+        return _verify_batch(db, row, objects, require_checks)
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        raise IntegrityError("malformed batch metadata") from exc
+
+
+def _verify_batch(
+    db: sqlite3.Connection, row: sqlite3.Row, objects: Path | None, require_checks: bool
+) -> Receipt:
+    """Validate evidence used by retries and ordering inside the same catalog transaction.
+
+    The on-disk relation contains redundant indexed columns plus the original payload.
+    Only compare these metadata on the write path. Retrying a batch additionally
+    verifies the bytes of that batch, never unrelated historical objects.
+    """
+    name, batch = row["dataset_id"], row["batch_id"]
+    observations = db.execute(
+        "SELECT * FROM observations WHERE dataset_id=? AND batch_id=? ORDER BY id",
+        (name, batch),
+    ).fetchall()
+    definition = db.execute(
+        "SELECT body FROM definitions WHERE dataset_id=? AND version=?",
+        (name, row["version"]),
+    ).fetchone()
+    if not definition or not observations or len(observations) != row["observation_count"]:
+        raise IntegrityError("missing definition or batch observations")
+    declared = json.loads(definition["body"])
+    if declared["dataset_id"] != name or declared["version"] != row["version"]:
+        raise IntegrityError("inconsistent batch definition")
+    records = []
+    changes = {}
+    seen = set()
+    for observation in observations:
+        item = json.loads(observation["payload"])
+        if (
+            _encode(item) != observation["payload"]
+            or item["available_at"] > row["recorded_at"]
+            or item["key"] != observation["fact_key"]
+            or any(
+                item[field] != observation[field]
+                for field in ("source", "delivery_id", "entity_id", "sequence", "raw_digest")
+            )
+        ):
+            raise IntegrityError("inconsistent observation fields")
+        records.append(item)
+        if observation["revision"] is not None:
+            changes[_key(item)] = dict(item, revision=observation["revision"])
+        if objects is not None and item["raw_digest"] not in seen:
+            _objects.verified(objects, item["raw_digest"])
+            seen.add(item["raw_digest"])
+
+    revisions = sum(o["revision"] is not None for o in observations)
+    if revisions != row["revisions"]:
+        raise IntegrityError("wrong receipt revision count")
+    inputs = [declared, records]
+    body = {}
+    if row["quarantine"] is not None:
+        if (
+            row["reference"] is not None
+            or revisions
+            or row["quarantine"]
+            not in (
+                "delivery_conflict",
+                "untrusted_sequence",
+                "out_of_order",
+                "sequence_conflict",
+            )
+        ):
+            raise IntegrityError("inconsistent quarantine receipt")
+    else:
+        if not row["reference"] or any(record["sequence"] is None for record in records):
+            raise IntegrityError("inconsistent accepted receipt")
+        try:
+            _, body = _manifest(db, name, row["reference"])
+        except LookupError as exc:
+            raise IntegrityError("missing receipt manifest") from exc
+        if body["definition"] != declared or body["published_at"] > row["recorded_at"]:
+            raise IntegrityError("receipt disagrees with manifest")
+        if revisions:
+            if body["batch_id"] != batch:
+                raise IntegrityError("receipt points to another publication")
+            published = {_key(f): f for f in body["facts"]}
+            if "plan" in body:
+                inputs.extend((body["plan"], body["computed_at"]))
+                for change in changes.values():
+                    change["origin_batch"] = batch
+            if any(published.get(key) != item for key, item in changes.items()):
+                raise IntegrityError("revisions disagree with manifest")
+        else:
+            # Confirmation receipts point at the head when recorded, even when
+            # several commits happened at the same time. Use append order, not time.
+            prior = db.execute(
+                """SELECT b.reference FROM observations o JOIN batches b
+                   USING (dataset_id, batch_id)
+                   WHERE o.dataset_id=? AND o.id<? AND b.revisions>0
+                   ORDER BY o.id DESC LIMIT 1""",
+                (name, observations[0]["id"]),
+            ).fetchone()
+            if not prior or prior["reference"] != row["reference"]:
+                raise IntegrityError("confirmation points to the wrong publication")
+
+    check = None
+    if _has_checks(db):
+        check = db.execute(
+            "SELECT * FROM batch_checks WHERE dataset_id=? AND batch_id=?", (name, batch)
+        ).fetchone()
+    if require_checks and not check:
+        raise IntegrityError("missing batch check")
+    if check:
+        params = json.loads(check["projection"])
+        material = [dict(row), params, [o["revision"] for o in observations]]
+        if check["checksum"] != digest(_encode(material).encode()) or (
+            revisions and params != inputs[2:]
+        ):
+            raise IntegrityError("receipt metadata changed")
+        inputs[2:] = params
+    if row["request"] != digest(_encode(inputs).encode()):
+        # Original DTX2 has no plan metadata for a projected quarantine (which
+        # can precede the first snapshot) or a projected same-value confirmation.
+        # Such legacy rows retain structural checks plus caller digest on retry.
+        legacy = (
+            not check and not revisions and (row["quarantine"] is not None or "plan" in body)
+        )
+        if not legacy:
+            raise IntegrityError("batch request disagrees with observations")
+    return _receipt(row)
+
+
 class Store:
     """Administrative writer. The clock supplies a trusted, aware publication time."""
 
@@ -410,10 +571,22 @@ class Store:
             self.objects.mkdir(exist_ok=True)
         _objects.sync_directory(self.root)
 
-    def receipt(self, dataset_id: str, batch_id: str) -> Receipt | None:
+    def receipt(
+        self, dataset_id: str, batch_id: str, *, require_checks: bool = False
+    ) -> Receipt | None:
         with _database(self.root) as db:
             row = _batch(db, dataset_id, batch_id)
-            return _receipt(row) if row else None
+            if row is None:
+                if (
+                    _has_checks(db)
+                    and db.execute(
+                        "SELECT 1 FROM batch_checks WHERE dataset_id=? AND batch_id=?",
+                        (dataset_id, batch_id),
+                    ).fetchone()
+                ):
+                    raise IntegrityError("missing batch receipt")
+                return None
+            return _checked_batch(db, row, objects=self.objects, require_checks=require_checks)
 
     def audit(self) -> _objects.Audit:
         # Exclude a concurrent archive step from this point-in-time admin report.
@@ -444,6 +617,7 @@ class Store:
         *,
         expected: str | None,
         projection: Projection | None = None,
+        require_checks: bool = False,
     ) -> Receipt:
         require_ids(batch_id)
         if expected is not None:
@@ -467,13 +641,30 @@ class Store:
         with _database(self.root, write=True) as db:
             existing = _batch(db, name, batch_id)
             if existing:
+                receipt = _checked_batch(
+                    db, existing, objects=self.objects, require_checks=require_checks
+                )
                 if existing["request"] != request:
                     raise Conflict("batch ID reused for different input")
-                return _receipt(existing)
+                return receipt
 
             current, previous = _manifest(db, name)
             if current != expected:
                 raise Conflict("stale expected snapshot")
+            # _merge depends on confirmations and quarantines as well as published
+            # values. Do not let changed indexed columns silently lower the high-water mark.
+            if (
+                _has_checks(db)
+                and db.execute(
+                    """SELECT 1 FROM batch_checks c WHERE c.dataset_id=? AND NOT EXISTS
+                   (SELECT 1 FROM batches b WHERE b.dataset_id=c.dataset_id
+                    AND b.batch_id=c.batch_id) LIMIT 1""",
+                    (name,),
+                ).fetchone()
+            ):
+                raise IntegrityError("missing batch receipt")
+            for recorded in db.execute("SELECT * FROM batches WHERE dataset_id=?", (name,)):
+                _checked_batch(db, recorded, require_checks=require_checks)
             _register(db, dataset, previous)
             quarantine = None
             try:
@@ -551,6 +742,7 @@ class Store:
                     len(records),
                 ),
             )
+            _record_check(db, name, batch_id, inputs[2:], revisions)
             db.executemany(
                 """INSERT INTO observations
                 (dataset_id, batch_id, source, delivery_id, entity_id, fact_key,

@@ -50,9 +50,9 @@ def _window(name: str, days: list[str], bars: dict) -> dict:
 
 def compute(facts: tuple[Fact, ...], computed_at: datetime, *, through: datetime) -> str:
     """Freeze the results and their input revisions inside the same manifest."""
-    timestamp(through)
+    cutoff = timestamp(through)
     ready = timestamp(computed_at)
-    if through > computed_at or any(f.available_at > computed_at for f in facts):
+    if cutoff > ready or any(timestamp(f.available_at) > ready for f in facts):
         raise ValueError("calculation predates inputs")
     sessions = [day for day in DAYS if close_at(day) <= through]
     results = {}

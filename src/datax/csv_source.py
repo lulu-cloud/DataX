@@ -10,7 +10,7 @@ from decimal import Context, Decimal, localcontext
 from pathlib import Path
 
 from ._objects import digest
-from .catalog import timestamp
+from .catalog import in_utc, timestamp
 from .market import CLOSE, ZONE
 from .quality import _text
 
@@ -155,15 +155,10 @@ def _mark(row: dict, *names: str) -> bool:
     return bool(markers & {"true", "1", "1.0"})
 
 
-def _validate(file: CsvInput, row: dict, day: date, imported: datetime, bar: dict) -> None:
+def _validate(file: CsvInput, row: dict, day: date, when: datetime, bar: dict) -> None:
     flags = bar["flags"]
     if row["ts_code"] != file.symbol:
         raise ValueError("identity_mismatch")
-    when = min(
-        t
-        for t in (file.source_published_at, file.first_seen_at, file.fetched_at, imported)
-        if t is not None
-    )
     if datetime.combine(day, CLOSE, ZONE) > when:
         raise ValueError("before_session_close")
     provider = row.get("source", "")
@@ -180,8 +175,17 @@ def _validate(file: CsvInput, row: dict, day: date, imported: datetime, bar: dic
         volume=None,
         amount=None,
     )
-    if status in ("0", "missing", "fetch_failed"):
+    no_price = status in ("0", "missing", "fetch_failed")
+    if no_price:
         flags.append("suspended" if status == "0" else status)
+    if row.get("quote_time"):
+        quote = _quote(row["quote_time"], day, when)
+        bar["quote_time"] = timestamp(quote)
+        if quote.date() < day:
+            flags.append("stale")
+    elif provider == "tencent_close_snapshot":
+        flags.append("missing_quote_time")
+    if no_price:
         return
     if status not in ("1", "previous_close", "estimated"):
         raise ValueError("unknown_status")
@@ -199,13 +203,6 @@ def _validate(file: CsvInput, row: dict, day: date, imported: datetime, bar: dic
         or _mark(row, "estimated", "is_estimated", "amount_estimated")
     ):
         flags.append("estimated")
-    if row.get("quote_time"):
-        quote = _quote(row["quote_time"], day, when)
-        bar["quote_time"] = timestamp(quote)
-        if quote.date() < day:
-            flags.append("stale")
-    elif provider == "tencent_close_snapshot":
-        flags.append("missing_quote_time")
     if bar["basis"] == "unknown":
         flags.append("unknown_basis")
     if fallback:
@@ -247,13 +244,15 @@ def _records(data: bytes) -> Iterator[tuple[int, int, bytes, dict]]:
     physical = [part + b"\n" for part in lines[:-1]]
     if lines[-1]:
         physical.append(lines[-1])
-    reader = csv.reader(
-        (part.decode("utf-8", "surrogateescape") for part in physical), strict=True
+    # Remove a BOM before CSV tokenization so the opening quote stays at column zero.
+    # Keep the original bytes untouched for physical offsets and archive checks.
+    decoded = (
+        part.decode("utf-8-sig" if index == 0 else "utf-8", "surrogateescape")
+        for index, part in enumerate(physical)
     )
+    reader = csv.reader(decoded, strict=True)
     try:
         columns = next(reader)
-        if columns:
-            columns[0] = columns[0].removeprefix("\ufeff")
         if (
             not _REQUIRED.issubset(columns)
             or len(set(columns)) != len(columns)
@@ -283,12 +282,15 @@ def _records(data: bytes) -> Iterator[tuple[int, int, bytes, dict]]:
 
 def parse(file: CsvInput, imported: datetime) -> tuple[bytes, list[dict]]:
     """Retain header, in-window records and undatable records, byte for byte."""
-    timestamp(imported)
-    if any(
-        t is not None and t > imported
+    imported = in_utc(imported)
+    known = [
+        in_utc(t)
         for t in (file.source_published_at, file.first_seen_at, file.fetched_at)
-    ):
+        if t is not None
+    ]
+    if any(t > imported for t in known):
         raise ValueError("input from the future")
+    when = min([imported, *known])
     records = _records(file.content)
     archive = bytearray(next(records)[2])
     bars = []
@@ -305,7 +307,7 @@ def parse(file: CsvInput, imported: datetime) -> tuple[bytes, list[dict]]:
                 raise ValueError("malformed_row")
             if bar["day"] not in SESSIONS:
                 raise ValueError("not_session")
-            _validate(file, row, day, imported, bar)
+            _validate(file, row, day, when, bar)
         except ValueError as exc:
             bar["flags"].extend(["invalid", str(exc)])
         bar["locator"] = {

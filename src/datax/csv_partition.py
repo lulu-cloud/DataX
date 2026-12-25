@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ._objects import IntegrityError
-from .catalog import Dataset, Fact
+from .catalog import Dataset, Fact, in_utc
 from .csv_source import CALENDAR, SESSIONS, identity
 from .market import WINDOWS, encode
 
@@ -18,23 +18,27 @@ FIELDS = ("close", *WINDOWS)
 COLUMNS = ("day", *(f"{b}_{f}" for b in BASES for f in FIELDS), "detail")
 
 
+SCHEMA = 2
+
+
 def definition(layout: str) -> Dataset:
     if layout not in ("sqlite", "parquet"):
         raise ValueError("unknown partition layout")
     return Dataset(
         f"trial.daily.{layout}",
         "stock/calendar/file",
-        1,
+        SCHEMA,
         "CNY,share,ratio",
         "local-trial",
         True,
     )
 
 
-def descriptor(files: list[dict]) -> str:
+def descriptor(files: list[dict], *, matrix_digest: str | None = None) -> str:
     return encode(
         {
-            "schema": 1,
+            "schema": SCHEMA,
+            "matrix_digest": matrix_digest,
             "calendar": CALENDAR,
             "files": files,
             "selection": "unique_per_session.v1",
@@ -70,9 +74,11 @@ def split_facts(symbol: str, facts: list[Fact]) -> tuple[Fact, dict[str, Fact]]:
         ):
             raise IntegrityError("wrong input identity")
         manifests.append(item)
-    if matrix.value != descriptor(manifests):
+    if matrix.value != descriptor(manifests, matrix_digest=matrix.raw_digest):
         raise IntegrityError("partition does not describe these exact inputs")
-    if any(source.available_at > matrix.available_at for source in sources.values()):
+    if any(
+        in_utc(source.available_at) > in_utc(matrix.available_at) for source in sources.values()
+    ):
         raise IntegrityError("partition predates an input")
     return matrix, sources
 

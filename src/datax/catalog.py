@@ -4,10 +4,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 
-def timestamp(value: datetime) -> str:
+def in_utc(value: datetime) -> datetime:
+    """Compare instants in UTC. Local wall time can repeat when DST ends."""
     if type(value) is not datetime or value.utcoffset() is None:
         raise ValueError("a timezone-aware datetime is required")
-    return value.astimezone(UTC).isoformat(timespec="microseconds")
+    return value.astimezone(UTC)
+
+
+def timestamp(value: datetime) -> str:
+    return in_utc(value).isoformat(timespec="microseconds")
 
 
 def require_ids(*values: str) -> None:
