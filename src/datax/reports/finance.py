@@ -9,6 +9,66 @@ from .statements import BALANCE, LABELS, UNITS, Row, number, statements
 SIX = Decimal("0.000001")
 
 
+def _adjusted_label(rows: list[Row], page: int) -> list[Row]:
+    """Map only diagnostic label characters to their exact source rows."""
+    pieces = []
+    for row in rows:
+        if row.page != page or not row.valid:
+            break
+        first = compact(row.cells[0][2])
+        if number(first) is None:
+            pieces.append((row, re.sub(r"（\d+）", "", first)))
+    text = "".join(part for _, part in pieces)
+    origins = [row for row, part in pieces for _ in part]
+    match = re.search(
+        r"归属于上市公司股东的扣除非经常性损益的净利润|"
+        r"扣除非经常性损益后归属于(?:母公司|本行)股东的净利润",
+        text,
+    )
+    if not match:
+        return []
+    return list({r.i: r for r in origins[match.start() : match.end()]}.values())
+
+
+def _profit_label(rows: list[Row], i: int) -> bool:
+    """An identical amount elsewhere in the summary is not a profit anchor."""
+    row = rows[i]
+    label = compact(row.cells[0][2])
+    if number(label) is not None:
+        if not 0 < i < len(rows) - 1:
+            return False
+        parts = (rows[i - 1], rows[i + 1])
+    elif label == "润" and i > 0:
+        parts = (rows[i - 1],)
+    else:
+        parts = ()
+    if parts:
+        if any(t.page != row.page or not t.valid or len(t.cells) != 1 for t in parts):
+            return False
+        label = "".join(compact(t.cells[0][2]) for t in parts) + ("润" if label == "润" else "")
+    return bool(re.fullmatch(r"归属于(?:上市公司|母公司|本行)股东的净利润(?:（元）)?", label))
+
+
+def _cumulative_column(head: list[Row], anchor: list) -> Row | None:
+    """Choose a physically labelled YTD column, never a nearby % or single quarter."""
+    for row in reversed(head[:-1]):
+        if row.page != head[-1].page or not row.valid:
+            break
+        candidates = [
+            (x, y)
+            for x, y, label in row.cells
+            if re.fullmatch(r"年初至(?:本)?报告期末|1[-至—]9月", compact(label))
+        ]
+        if candidates:
+            if len(candidates) != 1:
+                break
+            left, right = candidates[0]
+            if left - 6 <= (anchor[0] + anchor[1]) / 2 <= right + 6:
+                return row
+            break
+    return None
+
+
 def adjusted(src: Source, rows: list[Row], profit: dict) -> dict | None:
     """Summary only: anchor to the *same* reported YTD attributable profit column."""
     unit = profit["unit"]
@@ -18,8 +78,8 @@ def adjusted(src: Source, rows: list[Row], profit: dict) -> dict | None:
     for i, row in enumerate(rows):
         if row.page > 17:
             break
-        match = [c[1] for c in row.cells if number(c[2]) == anchor]
-        if len(match) != 1 or not row.valid:
+        match = [c for c in row.cells if number(c[2]) == anchor]
+        if len(match) != 1 or not row.valid or not _profit_label(rows, i):
             continue
         head = rows[max(0, i - 30) : i + 1]
         context = "".join(r.text for r in head)
@@ -27,10 +87,12 @@ def adjusted(src: Source, rows: list[Row], profit: dict) -> dict | None:
             r"人民币" + unit + r"|单位[:：]" + unit + r"|[（(]" + unit + r"[)）]", context
         ):
             continue
-        if src.period.endswith("Q3") and not re.search(
-            r"年初至报告期末|年初至本报告期末|1[-至—]9月|九个月", context
-        ):
-            continue
+        headers = [row.position(src), profit["locator"]]
+        if src.period.endswith("Q3"):
+            ytd = _cumulative_column(head, match[0])
+            if not ytd:
+                continue
+            headers.append(ytd.position(src))
         after = rows[i + 1 : i + 6]
         for j, r in enumerate(after):
             if not r.valid or r.page != row.page:
@@ -38,19 +100,10 @@ def adjusted(src: Source, rows: list[Row], profit: dict) -> dict | None:
             amounts = [(k, c) for k, c in enumerate(r.cells, 1) if number(c[2]) is not None]
             if not amounts:
                 continue
-            labels = "".join(
-                compact(t.cells[0][2]) for t in after[: j + 2] if number(t.cells[0][2]) is None
-            )
-            if (
-                not re.search(
-                    r"归属于上市公司股东的扣除非经常性损益的净利润|"
-                    r"扣除非经常性损益后归属于(?:母公司|本行)股东的净利润",
-                    re.sub(r"（\d+）", "", labels),
-                )
-                or "经营活动" in r.text
-            ):
+            labels = _adjusted_label(after[: j + 2], r.page)
+            if not labels or not labels[0].i <= r.i <= labels[-1].i or "经营活动" in r.text:
                 break
-            selected = [(k, v) for k, v in amounts if abs(v[1] - match[0]) < 10]
+            selected = [(k, v) for k, v in amounts if abs(v[1] - match[0][1]) < 10]
             if len(selected) != 1:
                 break
             k, cell = selected[0]
@@ -61,8 +114,9 @@ def adjusted(src: Source, rows: list[Row], profit: dict) -> dict | None:
                 "page": r.page,
                 "section": "主要会计数据和财务指标",
                 "locator": f"{r.position(src)}&column={k}",
-                "label_at": after[0].position(src),
-                "headers": [row.position(src), profit["locator"]],
+                "label_at": labels[0].position(src),
+                "label_rows": [part.position(src) for part in labels],
+                "headers": headers,
             }
     return None
 

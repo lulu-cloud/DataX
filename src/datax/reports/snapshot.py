@@ -13,7 +13,7 @@ from datax._objects import IntegrityError, archive, digest, sync_directory, veri
 from datax.report_market import Market
 
 from .finance import financials
-from .layout import DPI, PARSER, SPARSE, parse, vision
+from .layout import DPI, LEGACY, PARSER, SPARSE, parse, vision
 from .source import Source, sources
 
 EXCHANGE = "research.report.v1"
@@ -21,6 +21,17 @@ EXCHANGE = "research.report.v1"
 
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _ordered(*times: str) -> None:
+    stamps = [datetime.fromisoformat(value) for value in times]
+    if any(value.utcoffset() is None for value in stamps) or stamps != sorted(stamps):
+        raise ValueError("report processing clock moved backwards or missing offset")
+
+
+def check_cutoff(cutoff: date) -> None:
+    if type(cutoff) is not date or cutoff > datetime.now(ZoneInfo("Asia/Shanghai")).date():
+        raise ValueError("invalid or future cutoff")
 
 
 def encode(obj: object) -> bytes:
@@ -46,13 +57,16 @@ def commit(root: Path, metadata: dict) -> str:
     return sha
 
 
-def manifest(root: Path) -> dict:
+def manifest(root: Path, *, audit: bool = False) -> dict:
     raw = (root / "manifest").read_bytes()
     if digest(raw) != (root / "COMMIT").read_text():
         raise IntegrityError("incomplete or changed manifest")
     m = json.loads(raw)
-    if m["schema"] != "reports.local.v1" or m["parser"] != PARSER:
+    supported = {PARSER, LEGACY} if audit else {PARSER}
+    if m["schema"] != "reports.local.v1" or m["parser"] not in supported:
         raise IntegrityError("unsupported local parse version")
+    for item in m["documents"].values():
+        _ordered(item["observed_at"], item["available_at"], m["published_at"])
     return m
 
 
@@ -60,7 +74,7 @@ def load(root: Path, item: dict) -> tuple[Source, dict]:
     raw = verified(root / "objects", item["sha256"])
     data = json.loads(gzip.decompress(raw))
     src = Source.model_validate(data["source"])
-    if data["source"] != item["source"] or item["state"] != data["state"]:
+    if any(data[k] != item[k] for k in ("source", "state", "observed_at", "available_at")):
         raise IntegrityError("source or quality changed")
     return src, data
 
@@ -69,6 +83,7 @@ def process(src: Source, binary: Path | None, budget: int) -> tuple[dict, dict]:
     before = perf_counter()
     source = src.model_dump(mode="json")
     started = now()
+    check_cutoff(src.disclosed_on)
     data = parse(src, src.original(), binary, budget)
     if not src.primary:
         state = "supplement_only"
@@ -81,6 +96,7 @@ def process(src: Source, binary: Path | None, budget: int) -> tuple[dict, dict]:
     if state == "primary":
         data.update(financials(src, data["pages"]))
     data.update(source=source, state=state, observed_at=started, available_at=now())
+    _ordered(started, data["available_at"])
     pages = data["pages"]
     ocr = [p["ocr"] for p in pages if p["ocr"]]
     summary = {
@@ -95,6 +111,7 @@ def process(src: Source, binary: Path | None, budget: int) -> tuple[dict, dict]:
         "warnings": sum(p["warning_count"] for p in pages),
         "characters": sum(p["characters"] for p in pages),
         "replacement_count": sum(p["replacement_count"] for p in pages),
+        "actualtext_mismatches": sum(p["actualtext_mismatch"] for p in pages),
         "image_pages": sum(bool(p["images"]) for p in pages),
         "ocr_pages": len(ocr),
         "ocr_text": sum(bool(o.get("lines")) for o in ocr),
@@ -138,6 +155,9 @@ def ingest(
             documents[src.document] = {"sha256": sha, **entry}
             del data
     sync_directory(objects)
+    published = now()
+    for entry in documents.values():
+        _ordered(entry["observed_at"], entry["available_at"], published)
     sha = commit(
         output,
         {
@@ -153,7 +173,7 @@ def ingest(
                 "dpi": DPI,
             },
             "documents": documents,
-            "published_at": now(),
+            "published_at": published,
         },
     )
     return {
@@ -175,8 +195,7 @@ def export(
 ) -> dict:
     if retrospective is not True:
         raise PermissionError("only retrospective exports are supported")
-    if cutoff > datetime.now(ZoneInfo("Asia/Shanghai")).date():
-        raise ValueError("future cutoff")
+    check_cutoff(cutoff)
     catalog = manifest(parsed)
     selected = {
         k: v
@@ -192,6 +211,8 @@ def export(
     entries = {}
     for key, entry in selected.items():
         src, data = load(parsed, entry)
+        if src.document != key or data["parser"] != PARSER:
+            raise IntegrityError("document or parser mismatch")
         src.original()  # check the retained original before publishing any locator
         symbol = src.symbol
         if symbol not in markets:
@@ -218,6 +239,20 @@ def export(
             "market": view.at(src.disclosed_on, cutoff) if view else None,
         }
         result["published_at"] = now()
+        _ordered(
+            data["observed_at"],
+            data["available_at"],
+            catalog["published_at"],
+            result["published_at"],
+        )
+        if view:
+            prices = result["market"]
+            _ordered(
+                catalog["published_at"],
+                prices["imported_at"],
+                prices["computed_at"],
+                result["published_at"],
+            )
         raw = encode(result)
         create(output / f"{key}.json", raw)
         entries[key] = {

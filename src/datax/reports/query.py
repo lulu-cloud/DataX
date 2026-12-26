@@ -6,7 +6,8 @@ from pathlib import Path
 
 from datax._objects import digest
 
-from .snapshot import encode, load, manifest
+from .layout import LEGACY
+from .snapshot import check_cutoff, encode, load, manifest
 from .source import compact
 
 _LOCATOR = re.compile(
@@ -45,7 +46,8 @@ def _context(data: dict, ref: str, radius: int) -> list:
         p
         for p in data["passages"]
         if p["ref"] == ref
-        or data["pages"][p["page"] - 1]["segments"][p["paragraph"] - 1]["kind"] != "margin"
+        or data["pages"][p["page"] - 1]["segments"][p["paragraph"] - 1]["kind"]
+        not in ("margin", "footnote")
     ]
     for i, p in enumerate(all_text):
         if p["ref"] == ref:
@@ -103,7 +105,8 @@ def query(
 ) -> dict:
     if retrospective is not True:
         raise PermissionError("only retrospective reads are supported")
-    m = manifest(parsed)
+    check_cutoff(cutoff)
+    m = manifest(parsed, audit=True)
     entries = {
         k: v
         for k, v in m["documents"].items()
@@ -113,6 +116,7 @@ def query(
     }
     result = {
         "snapshot": digest(encode(m)),
+        "legacy_audit_only": m["parser"] == LEGACY,
         "retrospective_only": True,
         "cutoff": cutoff.isoformat(),
     }
@@ -138,8 +142,12 @@ def query(
         pdf_sha256=src.pdf_sha256,
         source_object=entries[document]["sha256"],
     )
+    if data["parser"] != m["parser"] or src.document != document:
+        raise ValueError("document or parser mismatch")
     if locate:
         result["origin"] = _expand(src, data, locate, raw_authorized)
+    elif m["parser"] == LEGACY:
+        raise LookupError("legacy snapshot for raw position audit only; re-parse to query")
     elif data["state"] != "primary":
         raise LookupError("not an identity-verified primary; raw audit only")
     elif facts:

@@ -12,7 +12,7 @@ from datax._objects import IntegrityError, digest
 from datax.reports import layout
 from datax.reports.demo import CUTOFF, DOCUMENT, synthetic
 from datax.reports.query import query
-from datax.reports.snapshot import encode, export, ingest
+from datax.reports.snapshot import encode, export, ingest, manifest
 from datax.reports.source import Source, sources
 
 SCOPE = {"cutoff": CUTOFF, "retrospective": True}
@@ -228,3 +228,98 @@ def test_warning_storm_stops_early(monkeypatch, index):
     monkeypatch.setattr(layout, "inspect", inspect)
     result = layout.parse(src.model_copy(update={"pages": 2}), raw, None, 0)
     assert result["skipped"] == 1 and len(result["pages"]) == 1
+
+
+def test_pdf_actualtext_cannot_override_visible_glyphs():
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 95), "VISIBLE ORIGINAL WORDS " * 3)
+        stream = page.get_contents()[0]
+        doc.update_stream(
+            stream,
+            b"/Span << /ActualText (FAKE 999,888) >> BDC\n"
+            + doc.xref_stream(stream)
+            + b"\nEMC",
+        )
+        page = doc.reload_page(page)
+        assert "FAKE" in page.get_text()
+        checked = layout.inspect(page, None)
+        assert checked["quality"] == "insufficient"
+        assert checked["actualtext_mismatch"] is True
+        assert "VISIBLE ORIGINAL" in checked["rows"][0][1][0][2]
+        assert "FAKE" not in str(checked["rows"])
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        ["04:04", "04:03", "04:02", "04:01"],  # observed > available
+        ["04:01", "04:04", "04:03", "04:05"],  # available > snapshot
+        ["04:01", "04:02", "04:05", "04:04"],  # snapshot > export
+    ],
+)
+def test_clock_rollback_prevents_commit(tmp_path, index, monkeypatch, times):
+    from datax.reports import snapshot
+
+    clock = iter(f"2025-01-01T{t}:00+00:00" for t in times)
+    monkeypatch.setattr(snapshot, "now", lambda: next(clock))
+    parsed = tmp_path / "parsed2"
+    out = tmp_path / "new"
+    with pytest.raises(ValueError, match="clock"):
+        ingest(index, parsed, archive_authorized=True)
+        export(parsed, out, **DOC)
+    assert (parsed / "COMMIT").exists() == (times[0] <= times[1] <= times[2])
+    assert not (out / "COMMIT").exists()
+
+
+def test_future_input_and_consistent_cutoff(index, parsed, tmp_path):
+    metadata = json.loads(index.read_bytes())[0]
+    metadata["disclosed_on"] = "2099-01-01"
+    index.write_bytes(encode([metadata]))
+    with pytest.raises(ValueError, match="future"):
+        ingest(index, tmp_path / "future", archive_authorized=True)
+    with pytest.raises(ValueError, match="future"):
+        query(parsed, retrospective=True, cutoff=date.max)
+    with pytest.raises(ValueError, match="future"):
+        export(parsed, tmp_path / "future-out", retrospective=True, cutoff=date.max)
+
+
+def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
+    from datax.reports import snapshot
+
+    class ClockMismatch:
+        def at(self, *args):
+            return {
+                "imported_at": "2099-01-01T00:00:00Z",
+                "computed_at": "2099-01-01T00:00:01Z",
+            }
+
+    monkeypatch.setattr(snapshot.Market, "read", lambda *args: ClockMismatch())
+    (tmp_path / "609999.SH_daily.csv").touch()
+    with pytest.raises(ValueError, match="clock"):
+        export(parsed, tmp_path / "out", market=tmp_path, **DOC)
+    assert not (tmp_path / "out" / "COMMIT").exists()
+
+
+def test_layout2_is_readable_only_for_locating_archived_sources(parsed, tmp_path):
+    import gzip
+
+    from datax.reports.layout import LEGACY
+
+    meta = manifest(parsed)
+    item = meta["documents"][DOCUMENT]
+    raw = (parsed / "objects" / item["sha256"]).read_bytes()
+    obj = json.loads(gzip.decompress(raw))
+    obj["parser"] = meta["parser"] = LEGACY
+    old = gzip.compress(encode(obj))
+    item["sha256"] = digest(old)
+    (parsed / "objects" / digest(old)).write_bytes(old)
+    (parsed / "manifest").write_bytes(encode(meta))
+    (parsed / "COMMIT").write_text(digest(encode(meta)))
+    assert query(parsed, locate="90001.pdf#page=1", raw_authorized=True, **DOC)[
+        "legacy_audit_only"
+    ]
+    with pytest.raises(LookupError, match="legacy"):
+        query(parsed, facts=True, **DOC)
+    with pytest.raises(IntegrityError):
+        export(parsed, tmp_path / "out", **DOC)

@@ -14,7 +14,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-PARSER = f"pymupdf-{pdf.VersionBind}.layout2"
+LEGACY = "pymupdf-1.28.2.layout2"
+PARSER = f"pymupdf-{pdf.VersionBind}.layout3"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -55,9 +56,9 @@ def recognize(page: pdf.Page, binary: Path) -> dict:
         return {"failure": type(e).__name__}
 
 
-def rows(page: pdf.Page) -> list:
+def rows(text_page: pdf.TextPage) -> list:
     """MuPDF sometimes splits a financial row into a block per column."""
-    blocks = page.get_text("dict", flags=pdf.TEXTFLAGS_TEXT)["blocks"]
+    blocks = text_page.extractDICT()["blocks"]
     spans = sorted(
         (s["origin"][1], s["bbox"][0], s["bbox"][2], s["size"], s["text"])
         for block in blocks
@@ -92,8 +93,20 @@ def inspect(page: pdf.Page, binary: Path | None) -> dict:
     pdf.TOOLS.reset_mupdf_warnings()
     errors = []
     content, images = [], []
+    disagreement = False
     try:
-        content = rows(page)
+        # /ActualText is an accessibility replacement. Some tagged PDFs reuse
+        # unrelated numbers from a different physical page without warnings.
+        glyphs = page.get_textpage(flags=pdf.TEXTFLAGS_TEXT | pdf.TEXT_IGNORE_ACTUALTEXT)
+        tagged = page.get_textpage(flags=pdf.TEXTFLAGS_TEXT)
+        content = rows(glyphs)
+        # The plain-text view can contain substitutions absent from the
+        # positioned spans. Conversely a moved cell can leave plain text intact.
+        disagreement = compact(glyphs.extractText()) != compact(
+            tagged.extractText()
+        ) or content != rows(tagged)
+        if disagreement:
+            errors.append("actualtext_mismatch")
         images = [
             [round(c, 2) for c in box]
             for kind, box in page.get_bboxlog()
@@ -120,6 +133,7 @@ def inspect(page: pdf.Page, binary: Path | None) -> dict:
         "images": images,
         "characters": len(text),
         "replacement_count": garbled,
+        "actualtext_mismatch": disagreement,
         "sparse": sparse,
         "ocr": ocr,
         "errors": errors,
@@ -242,11 +256,18 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
     for p in pages:
         n = p["page"]
         parts = []
+        in_notes = False
         for i, (y, cells) in enumerate(p["rows"], 1):
             line = " ".join(c[2].strip() for c in cells)
             key = compact(line)
             single = len(cells) == 1
-            level = heading(key, by_page.get(n, {})) if single else 0
+            # A small numbered footnote below the text region can sit on the
+            # very next baseline, even when the body ends in a decimal amount.
+            if y > p["size"][1] * 0.88 and re.match(
+                r"^(?:[①-⑳]|注[：:]|[（(]?\d{1,2}[)）]?[一-龥])", key
+            ):
+                in_notes = True
+            level = heading(key, by_page.get(n, {})) if single and not in_notes else 0
             if level:
                 section = line[:150]
                 outline.append({"section": section, "page": n, "level": level})
@@ -260,6 +281,8 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 and re.fullmatch(r"[-—]?\d+(?:/\d+)?[-—]?", key)
             ):
                 kind = "margin"
+            elif in_notes:
+                kind = "footnote"
             if (
                 kind == "text"
                 and parts
@@ -279,12 +302,14 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
         # halves unsuitable for citation, and expose adjacent rows on request.
         for part in parts:
             kind = part["kind"]
-            if kind == "margin":
+            if kind in ("margin", "footnote"):
                 continue
             if kind == "text" and unfinished:
                 part["continuation"] = True
             unfinished = (
-                kind == "text" and not STOP.search(part["text"]) and len(part["text"]) >= 12
+                kind == "text"
+                and not STOP.search(part["text"])
+                and (len(part["text"]) >= 12 or re.search(r"\d$", part["text"]))
             )
             if unfinished:
                 part["incomplete"] = True
@@ -296,7 +321,11 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
             quality = p["quality"]
             if (
                 part["kind"] not in ("text", "explanation")
+                or not 6 <= len(compact(part["text"])) <= 1200
                 or len(part["text"]) > 1200
+                or re.match(
+                    r"^(?:百万元|万元|亿元|元|个百分点)[，。、；：]", compact(part["text"])
+                )
                 or part.get("incomplete")
                 or part.get("continuation")
                 or not STOP.search(part["text"])

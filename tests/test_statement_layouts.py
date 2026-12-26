@@ -203,7 +203,9 @@ def test_q3_adjusted_profit_must_match_cumulative_column_and_neighbor_label():
 
 def test_chinese_year_and_traditional_code():
     p = page(
-        line("股票代碼：609999"), line("示例公司股份有限公司"), line("二○二三年第一季度报告")
+        line("股票代碼：609999 股票简称：示例公司"),
+        line("示例公司股份有限公司"),
+        line("二○二三年第一季度报告"),
     )
     assert set(source("2023Q1").identity([p]).values()) == {1}
     assert source("2023Q3").identity([p])["period"] is None
@@ -233,3 +235,230 @@ def test_right_column_explanation_does_not_mix_neighboring_row_numbers():
     chosen = [q for q in passages if q["quality"] == "valid"]
     assert len(chosen) == 1 and chosen[0]["text"] == "主要系部分产品原材料价格变化所致。"
     assert p["segments"][chosen[0]["paragraph"] - 1]["origin_cells"] == [[2, 3], [3, 3]]
+
+
+@pytest.mark.parametrize("extra", ["同比变动（%）", "增减额", "其他金额"])
+def test_unbound_extra_columns_rejected(extra):
+    m, d = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：万元"),
+            line("项目", "2023年度", "2022年度", extra),
+            line("营业收入", "120", "100", "20"),
+        )
+    )
+    assert "revenue" not in m and "ambiguous_headers" in d["issues"].values()
+
+
+def test_verified_column_positions_do_not_slide_when_row_has_extra_fields():
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：万元"),
+            line("项目", "2023年度", "2022年度"),
+            line("营业收入", "120", "100", "20"),
+        )
+    )
+    assert m == {"revenue": "1200000", "revenue_yoy": "20.000000"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "2022年度",
+        "2023年1月至3月",
+        "2023年1月—6月",
+        "2023年1月至2023年9月",
+        "2023年半年度",
+        "2023年6月30日",
+        "2024年度",
+        "2023年7-12月",
+        "币种：日元",
+        "币种：英镑",
+        "币种：USD",
+        "币种：未知",
+    ],
+)
+def test_relative_headers_do_not_override_period_or_currency(extra):
+    m, d = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line(extra),
+            line("项目", "本期发生额", "上期发生额"),
+            line("营业收入", "120", "100"),
+        )
+    )
+    assert not m and "ambiguous_headers" in d["issues"].values()
+
+
+@pytest.mark.parametrize(
+    "label", ["单位：元 币种：日元", "单位：元 币种：英镑", "单位：元|币种：USD"]
+)
+def test_foreign_currency_next_to_unit(label):
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line(label),
+            line("项目", "2023年度", "2022年度"),
+            line("营业收入", "120", "100"),
+        )
+    )
+    assert not m
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        [
+            line("母公司利润表（未经审计）"),
+            line("单位：万元"),
+            line("项目", "2023年度", "2022年度"),
+        ],
+        [line("母公司利润表（未经审计）")],
+        [line("单位：万元")],
+        [line("项目", "2023年度", "2021年度")],
+        [line("2022年度")],
+        [line("币种：美元")],
+        [line("项目", "本期金额", "上期金额")],
+        [line("调整前"), line("调整后")],
+    ],
+)
+def test_new_headers_break_previous_table(boundary):
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("营业收入", "120", "100"),
+        ),
+        page(*boundary, line("营业成本", "800", "700"), n=2),
+    )
+    assert m == {"revenue": "120", "revenue_yoy": "20.000000"}
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        {"page": 2, "rows": [], "quality": "insufficient"},
+        page(line("信息不足"), n=2) | {"quality": "insufficient"},
+    ],
+)
+def test_missing_or_bad_middle_page_breaks_inheritance(damaged):
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("营业收入", "120", "100"),
+        ),
+        damaged,
+        page(line("营业成本", "800", "700"), n=3),
+    )
+    assert "revenue" in m and "cost" not in m
+
+
+def test_actual_label_positions_exclude_preceding_tail_and_intervening_note():
+    _, d = metrics(
+        page(
+            line("单位：元"),
+            line("归属于上市公司股"),
+            line(None, "123", "100"),
+            line("东的净利润"),
+            line("归属于上市公司股"),
+            line("（2）"),
+            line("东的扣除非经常性", "107", "94"),
+            line("损益的净利润"),
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("归属于母公司股东的净利润", "123", "100"),
+        )
+    )
+    item = d["cells"]["adjusted_profit"][0]
+    prefix = "123.pdf#page=1&row="
+    assert item["label_at"] == prefix + "5"
+    assert item["label_rows"] == [prefix + str(i) for i in (5, 7, 8)]
+    assert item["locator"] == prefix + "7&column=2"
+    assert item["headers"][0] == prefix + "3"
+
+
+def test_footnote_not_joined_to_amount_or_allowed_to_end_main_sentence():
+    a = page(
+        line("期末示例公司虚拟订单累计金额为123.45"),
+        line("2说明该笔费用的计算方法。"),
+        line("3另一条表下注释。"),
+    )
+    a["rows"] = [(758, a["rows"][0][1]), (784, a["rows"][1][1]), (795, a["rows"][2][1])]
+    b = page(line("亿元，较上年末增长若干。"), line("致。"), line("这是另一个完整句子。"), n=2)
+    pages = [a, b]
+    _, ps = structure(source(), [], pages)
+    assert ps[0]["text"].endswith("123.45")
+    assert [s["kind"] for s in a["segments"]] == ["text", "footnote", "footnote"]
+    assert all(p["quality"] == "insufficient" for p in ps[:5])
+    assert ps[5]["quality"] == "valid"
+    context = _context({"pages": pages, "passages": ps}, ps[3]["ref"], 1)
+    assert context[0]["ref"] == ps[0]["ref"]
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        line("归属于上市公司股东的净利润", "150", "20", None, "30"),
+        line("营业收入", "50", "20", "150", "30"),
+    ],
+)
+def test_adjusted_rejects_wrong_metric_and_missing_ytd_anchor(anchor):
+    m, d = metrics(
+        page(
+            line("单位：元"),
+            line("项目", "本报告期", "变动", "年初至报告期末", "变动"),
+            anchor,
+            line("归属于上市公司股东的扣除非经常性损益的净利润", "48", "18", "111", "10"),
+            line("合并年初到报告期末利润表"),
+            line("单位：元"),
+            line("项目", "本期发生额", "上期发生额"),
+            line("归属于母公司股东的净利润", "150", "100"),
+        ),
+        period="2023Q3",
+    )
+    assert m["profit"] == "150" and "adjusted_profit" not in m
+    assert "adjusted_profit" in d["issues"]
+
+
+def test_identity_cannot_be_reconstructed_from_a_historical_mention():
+    cover = page(line("示例公司股份有限公司"), line("2023年半年度报告"))
+    profile = page(
+        line("股票简称", "示例公司", "股票代码", "609999"),
+        line("参见本公司的2023年年度报告"),
+        n=2,
+    )
+    assert all(source("2023H1").identity([cover, profile]).values())
+    assert not source().identity([cover, profile])["period"]
+
+
+def test_shareholder_name_or_summary_title_do_not_establish_issuer_identity():
+    cover = page(
+        line("企业样本股份有限公司"),
+        line("2023年年度报告"),
+        line("证券代码：609999 证券简称：企业样本"),
+    )
+    holder = page(line("十大股东"), line("示例公司股份有限公司"), n=2)
+    identity = source().identity([cover, holder])
+    assert not identity["legal_name"] and not identity["company"]
+    summary = page(
+        line("示例公司股份有限公司"),
+        line("2023年年度报告摘要"),
+        line("证券代码：609999 证券简称：示例公司"),
+    )
+    assert not source().identity([summary])["period"]
+
+
+def test_repeated_header_requires_consistent_geometry():
+    head = line("项目", "2023年度", "2022年度")
+    first = page(line("合并利润表"), line("单位：元"), head, line("营业收入", "120", "100"))
+    m, _ = metrics(first, page(head, line("营业成本", "70", "60"), n=2))
+    assert m["cost"] == "70"
+    shifted = [[x + 90, y + 90, value] for x, y, value in head]
+    m, _ = metrics(first, page(shifted, line("营业成本", "70", "60"), n=2))
+    assert "cost" not in m

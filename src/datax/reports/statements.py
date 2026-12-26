@@ -87,12 +87,37 @@ class Columns:
     comparison: str
 
 
+# Allow only proven statement headings and unit declarations. A new or
+# damaged table may interrupt a continuation even if we cannot parse its title.
+TABLE_BOUNDARY = re.compile(
+    r"(?:资产负债|利润|损益|现金流量|权益变动|财务报)表|(?:母公司|本行)(?:报表|财务)"
+)
+MEASURE = re.compile(
+    r"[（(]?(?:除特别注明外，)?(?:金额|货币)?单位(?:[:：]|均以|均为)"
+    r"(?:人民币)?(百万元|亿元|万元|元)(?:列示)?[）)]?"
+    r"(?:\|?币种[:：]人民币)?(?:\|?审计类型[:：](?:未经审计|经审计))?"
+)
+HEADER_PREFIX = re.compile(r"项目|资产|负债和所有者权益|附注[一二三四五六七八九十]*")
+RESTART = re.compile(
+    r"(?:^|\|)单位|单位[:：]|[货金](?:币|额)单位|币种|本集团\|本行|"
+    r"本期(?:发生额|金额)|上期(?:发生额|金额)|期末余额|期初余额|上年年末余额|"
+    r"调整前|调整后|重述前|重述后|20\d\d年(?![^|]{0,8}报告)"
+)
+MONTHS = re.compile(r"(\d{1,2})月?[-—–至到](?:(20\d\d)年)?(\d{1,2})月")
+YEAR_LABEL = re.compile(
+    r"(20\d\d)年(?:度|半年度|第一季度|前三季度|\d{1,2}月\d{1,2}日|1[-—至]\d{1,2}月)?"
+)
+
+
 def period_matches(
     src: Source, name: str, context: str, labels: list[str], relative: bool
 ) -> bool:
-    """Reject contradictory explicit periods, even if the column years look right."""
+    """Verify dates and durations as well as the relative/explicit year labels."""
     end = src.effective
     if end is None:
+        return False
+    output_years = re.findall(r"(20\d\d)年", context)
+    if relative and any(int(y) != end.year for y in output_years):
         return False
     for year, month, day in re.findall(r"(20\d\d)年(\d{1,2})月(\d{1,2})日", context):
         expected = end
@@ -106,15 +131,31 @@ def period_matches(
             return False
     if name == "资产负债":
         if relative:
-            return True
+            return not MONTHS.search(context)
         dates = [(int(m), int(d)) for m, d in re.findall(r"(\d{1,2})月(\d{1,2})日", context)]
         return dates[-len(labels) :] == [(end.month, end.day), (12, 31)] * (len(labels) // 2)
-    for start, month in re.findall(r"(\d+)[-—至](\d+)月", context):
+    for start, finish_year, month in MONTHS.findall(context):
+        if finish_year and int(finish_year) != end.year:
+            return False
         if (int(start), int(month)) != (1, end.month) and not (
             len(labels) == 4 and src.period.endswith("Q3") and start == "7" and month == "9"
         ):
             return False
-    periods = re.findall(r"20\d\d年(第一季度|第二季度|第三季度|前三季度|半年度|度)", context)
+    # Reject conflicting stand-alone month, semester and abbreviated quarter
+    # labels even when the two amount columns themselves are relative.
+    outside_ranges = MONTHS.sub("", context)
+    if any(int(m) != end.month for m in re.findall(r"(\d{1,2})月", outside_ranges)):
+        return False
+    if re.search(r"上半年|前六个月", context) and end.month != 6:
+        return False
+    if re.search(r"下半年|第四季|第三季|第二季|年[二三四]季", context):
+        return False
+    for numeral in re.findall(r"(\d+|[一二三四五六七八九十]+)个月", context):
+        if numeral not in {str(end.month), {3: "三", 6: "六", 9: "九", 12: "十二"}[end.month]}:
+            return False
+    periods = re.findall(
+        r"20\d\d年(第一季度|第二季度|第三季度|第四季度|前三季度|半年度|度)", context
+    )
     expected = {"Q1": "第一季度", "Q3": "前三季度", "H1": "半年度", "FY": "度"}
     if any(value != expected[src.period[4:]] for value in periods):
         return False
@@ -130,38 +171,56 @@ def period_matches(
 
 
 def columns(src: Source, group: list[Row], name: str) -> Columns | None:
-    """Prove currency, unit, scope, period and comparison before reading values."""
+    """Bind each value column to the physical cell that proves its meaning."""
     title = group[0].text
     year = src.period[:4]
     prev = str(int(year) - 1)
-    head = group[:10]
     units = set()
-    years, centers = [], []
-    relative = False
-    for row in head:
+    for n, row in enumerate(group[1:10], 1):
         text = row.text
-        if "单位" in text:
-            units.update(re.findall(r"(?:人民币|单位[:：])(百万元|亿元|万元|元)", text))
+        if TABLE_BOUNDARY.search(text):
+            return None
+        if "单位" in text and "编制单位" not in text:
+            matched = MEASURE.fullmatch(text)
+            if not matched:
+                return None
+            units.add(matched[1])
+        elif "币种" in text and not re.fullmatch("币种[:：]人民币", text):
+            return None
         labels = [compact(c[2]) for c in row.cells]
-        years = [v[:4] for v in labels if re.match(r"^20\d\d年", v)]
+        bound = [(k, m[1]) for k, v in enumerate(labels) if (m := YEAR_LABEL.fullmatch(v))]
         relative = (
             labels[-2:] in (["期末余额", "上年年末余额"], ["期末余额", "期初余额"])
             if name == "资产负债"
             else labels[-2:] in (["本期发生额", "上期发生额"], ["本期金额", "上期金额"])
         )
-        if len(years) >= 2 or relative:
-            count = 2 if relative else len(years)
-            centers = [(c[0] + c[1]) / 2 for c in row.cells[-count:]]
-            end = group.index(row) + 1
-            if len(years) == 4 or labels[-1] in (year + "年", prev + "年"):
+        if len(bound) < 2 and not relative:
+            if any(int(y) != int(year) for y in re.findall(r"(20\d\d)年", text)):
+                return None
+            continue
+        years = [y for _, y in bound]
+        positions = [len(labels) - 2, len(labels) - 1] if relative else [i for i, _ in bound]
+        # No trailing variance columns, unknown leading columns or interleaving.
+        if positions != list(range(positions[0], len(labels))) or not all(
+            HEADER_PREFIX.fullmatch(label) for label in labels[: positions[0]]
+        ):
+            return None
+        centers = [(row.cells[k][0] + row.cells[k][1]) / 2 for k in positions]
+        end = n + 1
+        # Separate year and month rows are common in bank reports.
+        if end < len(group) and all(re.fullmatch(r"20\d\d年", labels[k]) for k in positions):
+            following = group[end].text
+            if MONTHS.search(following) or re.search(r"\d{1,2}月\d{1,2}日", following):
                 end += 1
-            break
-    if not centers or len(units) != 1 or not all(r.valid for r in head[:end]):
+        break
+    else:
         return None
-    context = "/".join(r.text for r in head[:end])
-    if re.search("美元|港元|欧元|调整前|调整后|重述前|重述后", context):
+    if len(units) != 1 or not all(r.valid for r in group[:end]):
         return None
-    if not period_matches(src, name, context, labels[-count:], relative):
+    context = "/".join(r.text for r in group[:end])
+    if re.search("调整前|调整后|重述前|重述后", context):
+        return None
+    if not period_matches(src, name, context, [labels[k] for k in positions], relative):
         return None
     comparison = (
         ("期初" if "期初余额" in context else "上年末") if name == "资产负债" else "上年同期"
@@ -178,30 +237,27 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
     elif years != [year, prev] and not relative:
         return None
     return Columns(
-        title, units.pop(), [r.position(src) for r in head[:end]], centers, choices, comparison
+        title, units.pop(), [r.position(src) for r in group[:end]], centers, choices, comparison
     )
 
 
 def pair(src: Source, col: Columns, row: Row, metric: str, start: Row) -> list | None:
-    count = len(col.centers)
-    # In a group/bank combined table, only group attributable profit is filled.
-    if metric == "profit" and "及公司" in col.title and len(row.cells) == 3:
-        count = 2
-    if len(row.cells) < count or not row.valid:
+    if not row.valid:
         return None
     cells = []
     for idx in col.indexes:
-        i = len(row.cells) - count + idx
-        left, right, raw = row.cells[i]
+        center = col.centers[idx]
+        distance = min(abs(other - center) for k, other in enumerate(col.centers) if k != idx)
+        selected = [
+            (i, raw)
+            for i, (left, right, raw) in enumerate(row.cells, 1)
+            if abs((left + right) / 2 - center) < distance / 2
+        ]
+        if len(selected) != 1:
+            return None
+        i, raw = selected[0]
         amount = number(raw)
         if amount is None:
-            return None
-        # A missing cell must not shift an adjacent note or a single-period figure
-        # into one of the selected columns.
-        distance = min(
-            abs(center - col.centers[idx]) for k, center in enumerate(col.centers) if k != idx
-        )
-        if abs((left + right) / 2 - col.centers[idx]) >= distance / 2:
             return None
         if metric == "capex":
             amount = abs(amount)
@@ -212,13 +268,41 @@ def pair(src: Source, col: Columns, row: Row, metric: str, start: Row) -> list |
                 "raw": raw,
                 "page": row.page,
                 "section": col.title,
-                "locator": f"{row.position(src)}&column={i + 1}",
+                "locator": f"{row.position(src)}&column={i}",
                 "label_at": start.position(src),
                 "headers": col.header,
                 "comparison": col.comparison,
             }
         )
     return cells
+
+
+def body(group: list[Row], col: Columns) -> list[Row]:
+    """Stop rather than inheriting a scope past an uncertain page or new table."""
+    start = len(col.header)
+    for k, row in enumerate(group):
+        if not row.valid or (k and row.page > group[k - 1].page + 1):
+            return group[start:k]
+        if k >= start and (TABLE_BOUNDARY.search(row.text) or RESTART.search(row.text)):
+            # Some continuations repeat just the same column headings. Require
+            # matching text *and* physical locations near the top of a new page.
+            repeated = (
+                row.page > group[start - 1].page
+                and row.i <= 4
+                and any(
+                    old.text == row.text
+                    and len(old.cells) >= 2
+                    and len(old.cells) == len(row.cells)
+                    and all(
+                        abs((a[0] + a[1] - b[0] - b[1]) / 2) < 4
+                        for a, b in zip(old.cells, row.cells, strict=True)
+                    )
+                    for old in group[1:start]
+                )
+            )
+            if not repeated:
+                return group[start:k]
+    return group[start:]
 
 
 def identify(group: list[Row], index: int, name: str) -> str | None:
@@ -264,6 +348,7 @@ def statements(src: Source, rows: list[Row]) -> tuple[dict, dict]:
         if not col:
             issues[group[0].position(src)] = "ambiguous_headers"
             continue
+        group = body(group, col)
         for k, row in enumerate(group):
             key = identify(group, k, name)
             if not key:

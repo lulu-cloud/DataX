@@ -72,30 +72,75 @@ class Source(BaseModel):
         return raw
 
     def identity(self, pages: list[dict]) -> dict[str, int | None]:
-        """Require code + company + period in the PDF, even if the filename looks right."""
-        code = self.symbol[:6]
-        pattern = r"(?:证券|股票|公司|A股)代[码碼][:：]?" + code + r"(?!\d)"
-        # Translate only the four digits of the year; 季度 numbering remains Chinese.
-        year = self.period[:4]
-        period = year + PERIODS[self.period[4:]][1] if self.effective else r"(?!)"
-        checks = {
-            "code": pattern,
-            "company": re.escape(self.company),
-            "legal_name": re.escape(self.legal_name),
-            "period": period,
-        }
-        results = dict.fromkeys(checks, None)
-        for p in pages[:8]:
-            text = "".join(compact(c[2]) for _, cells in p["rows"] for c in cells)
-            text = re.sub(
-                "[二][〇○][一二三四五六七八九〇○]{2}",
-                lambda m: m[0].translate(CHINESE_YEAR),
-                text,
+        """Bind cover, period and labelled code/short name. Ignore narrative mentions."""
+        result = dict.fromkeys(("code", "company", "legal_name", "period"), None)
+        if not pages or not self.effective or pages[0].get("actualtext_mismatch"):
+            return result
+
+        def lines(p):
+            for _, cells in p["rows"]:
+                line = "".join(compact(c[2]) for c in cells)
+                line = line.translate(str.maketrans("銀碼報簡稱", "银码报简称"))
+                yield re.sub(
+                    "[二][〇○][一二三四五六七八九〇○]{2}",
+                    lambda m: m[0].translate(CHINESE_YEAR),
+                    line,
+                )
+
+        # A graphical cover can omit the year. In that case only the repeated
+        # masthead at the very top of the next page is accepted as its title.
+        cover = list(lines(pages[0]))[:10]
+        title = re.compile(r"(20\d\d年?(?:年度|半年度|第一季度|第三季度)报告)(摘要)?")
+        titles = [m for line in cover for m in title.finditer(line)]
+        n = 1
+        if not titles and len(pages) > 1 and not pages[1].get("actualtext_mismatch"):
+            second = list(lines(pages[1]))[:3]
+            if any(line.startswith(self.legal_name) for line in second):
+                titles = [m for line in second for m in title.finditer(line)]
+                n = 2
+        if (
+            titles
+            and all(
+                not m[2] and re.fullmatch(self.period[:4] + PERIODS[self.period[4:]][1], m[1])
+                for m in titles
             )
-            for key, regex in checks.items():
-                if results[key] is None and re.search(regex, text):
-                    results[key] = p["page"]
-        return results
+            and not any("摘要" in t for t in cover)
+        ):
+            result["period"] = n
+        if any(
+            line == self.legal_name
+            or (line.startswith(self.legal_name) and title.match(line[len(self.legal_name) :]))
+            for line in cover
+        ):
+            result["legal_name"] = 1
+
+        code_pattern = re.compile(r"(?:证券|股票|公司|A股)代码[:：]?(\d{6})(?!\d)")
+        short_pattern = re.compile(
+            r"(?:证券|股票|公司|A股)简称[:：]?"
+            + re.escape(self.company)
+            + r"(?=$|[；;（(]|公告编号|股票代码|证券代码|公司代码|A股代码)"
+        )
+        code = self.symbol[:6]
+        for t in cover:
+            found = code_pattern.search(t)
+            if found and (found[1] != code or "简称" in t and not short_pattern.search(t)):
+                return result
+        # Annual bank reports may put the A-share profile after a long preface.
+        # The ID must share a labelled row with its short name, or be immediately
+        # below a dedicated short-name row on the very same page.
+        for p in pages[:12]:
+            if p.get("actualtext_mismatch"):
+                continue
+            text = list(lines(p))
+            for i, t in enumerate(text):
+                found = code_pattern.search(t)
+                if not found or found[1] != code:
+                    continue
+                if short_pattern.search(t) or (i and short_pattern.fullmatch(text[i - 1])):
+                    result["code"] = p["page"]
+                    result["company"] = p["page"]
+                    return result
+        return result
 
 
 def sources(raw: bytes) -> list[Source]:
