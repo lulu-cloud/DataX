@@ -870,3 +870,116 @@ def test_ordinal_lookalikes_do_not_clear_footnote_continuation(head):
     p["superscript_rows"] = [1]
     _, fragments = structure(source(), [], [p])
     assert all(f["quality"] == "insufficient" for f in fragments)
+
+
+@pytest.mark.parametrize(
+    "label,sheet,metric",
+    [
+        ("归属于母公司股东的净利润", "利润", "profit"),
+        ("净利润", "利润", "net_profit"),
+        ("营业收入", "利润", "revenue"),
+        ("经营活动产生的现金流量净额", "现金流量", "operating_cash_flow"),
+        ("购建固定资产和其他资产支付的现金", "现金流量", "capex"),
+        ("存货", "资产负债", "inventory"),
+    ],
+)
+@pytest.mark.parametrize(
+    "suffix",
+    ["（万元）", "（美元）", "（%）", "同比增长率", "单位：千元", "(USD)", "比上年同期增减"],
+)
+def test_trailing_label_in_same_physical_column_not_a_supported_amount(
+    label, sheet, metric, suffix
+):
+    dates = (
+        ("2023年12月31日", "2022年12月31日")
+        if sheet == "资产负债"
+        else ("2023年度", "2022年度")
+    )
+    m, d = metrics(
+        page(
+            line("合并" + sheet + "表"),
+            line("单位：元"),
+            line("项目", *dates),
+            line(label, "150", "100"),
+            line(suffix),
+        )
+    )
+    assert metric not in m
+    assert d["issues"]["123.pdf#page=1&row=5"] == "ambiguous_label_continuation"
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        "利息收入",
+        "利息支出",
+        "（一）按经营持续性分类",
+        "营业成本",
+        "销售费用",
+        "净利润归属于：",
+    ],
+)
+def test_recognized_next_account_does_not_poison_complete_previous_row(sibling):
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("归属于母公司股东的净利润", "150", "100"),
+            line(sibling),
+            line("营业成本", "90", "70"),
+        )
+    )
+    assert m["profit"] == "150" and m["cost"] == "90"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [line("（万元）", "1")],
+        [line("（万", "元）")],
+        [line("（净亏损以“-”号填列）"), line("（万元）")],
+        [line("（净亏损以“-”号填列）"), line("增长率")],
+    ],
+)
+def test_unit_or_ratio_cannot_hide_beside_note_or_below_loss_convention(tail):
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("归属于母公司股东的净利润", "150", "100"),
+            *tail,
+            line("营业成本", "90", "70"),
+        )
+    )
+    assert "profit" not in m and m["cost"] == "90"
+
+
+def test_unit_on_extra_line_after_wrapped_label():
+    m, _ = metrics(
+        page(
+            line("合并现金流量表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("经营活动产生的现金流"),
+            line(None, "32", "20"),
+            line("量净额"),
+            line("（千元）"),
+        )
+    )
+    assert "operating_cash_flow" not in m
+
+
+def test_numbered_financial_heading_is_a_new_item():
+    m, _ = metrics(
+        page(
+            line("合并现金流量表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line("经营活动产生的现金流量净额", "32", "20"),
+            line("2.", "现金及现金等价物净变动情况："),
+            line("现金期末余额", "70", "80"),
+        )
+    )
+    assert m["operating_cash_flow"] == "32"

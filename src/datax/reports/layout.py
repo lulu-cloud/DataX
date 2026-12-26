@@ -14,8 +14,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout5"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout6"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(

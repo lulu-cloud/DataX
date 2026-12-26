@@ -393,6 +393,60 @@ def identify(group: list[Row], index: int, name: str) -> str | None:
     return None
 
 
+# Physical newlines alone do not delimit accounts. Only unambiguous item
+# names and section markers may follow an amount as a lone left-column line.
+NEW_ITEM = re.compile(
+    r"(?:[0-9]{1,2}[.．、][一-龥]+(?:情况|分类|说明|明细)[:：]?)|"
+    r"(?:其中[:：]|减[:：]|[一二三四五六七八九十]+、)?"
+    r"(?:[\u4e00-\u9fff]{1,24}(?:收入|支出|资产|负债|款项?|成本|费用|利润|现金流量|"
+    r"现金|净额|资源|准备|损失|收益|存款|权益|投资|税金|税费)|"
+    r"存货|净利润|(?:净利润)?归属于|[（(][一二三四五六七八九十]+[）)]按.+分类)"
+    r"[:：]?"
+)
+
+
+QUALIFIER = re.compile(
+    r"^(?:[（(](?![一二三四五六七八九十\d]+[)）])|同比|环比|增长|增减|比上年|"
+    r"单位|币种|变动幅度|[％%]|(?:人民币)?(?:万|百万|千|亿)?元$)"
+)
+
+
+def ambiguous_continuation(rows: list[Row], k: int, metric: str) -> Row | None:
+    """Look beyond the value row even when a foreign unit stopped the body.
+
+    The first baseline may contain both the complete-looking account name and
+    both amounts. A separate unit, ratio or unknown continuation underneath
+    still belongs to the same candidate until a different item is recognizable.
+    """
+    label = rows[k]
+    aligned = len(label.cells) > 1
+    amount = label if aligned else rows[k + 1]
+    end = k if aligned else k + 1
+    if not aligned and number(amount.cells[0][2]) is not None:
+        end += 1  # identify() checked the second half of the split name.
+    limit = label.cells[1][0] if aligned else amount.cells[-2][0]
+    for tail in rows[end + 1 : end + 3]:
+        if tail.page != label.page or tail.cells[0][0] >= limit:
+            return None
+        text = tail.text.replace("|", "")
+        if re.fullmatch(
+            r"\d+(?:/\d+)?|[一二三四五六七八九十]+、（[一二三四五六七八九十]+", text
+        ):
+            return None  # Page number or separate Chinese note number.
+        if aligned and metric in ("profit", "net_profit") and re.fullmatch(LOSS_NOTE, text):
+            # A supported loss convention may itself wrap onto another line.
+            aligned = False
+            continue
+        if QUALIFIER.match(text):
+            return tail
+        if not aligned or any(number(c[2]) is not None for c in tail.cells[1:]):
+            return None
+        if NEW_ITEM.fullmatch(text) or TABLE_BOUNDARY.search(text):
+            return None
+        return tail
+    return None
+
+
 def statements(src: Source, rows: list[Row]) -> tuple[dict, dict]:
     groups = []
     for i, r in enumerate(rows):
@@ -410,6 +464,7 @@ def statements(src: Source, rows: list[Row]) -> tuple[dict, dict]:
         if not col:
             issues[group[0].position(src)] = "ambiguous_headers"
             continue
+        physical = group[len(col.header) :]
         group = body(group, col)
         for k, row in enumerate(group):
             key = identify(group, k, name)
@@ -430,6 +485,9 @@ def statements(src: Source, rows: list[Row]) -> tuple[dict, dict]:
             ):
                 cells = pair(src, col, group[k + 1], key, row)
             if not cells:
+                continue
+            if suffix := ambiguous_continuation(physical, k, key):
+                issues[suffix.position(src)] = "ambiguous_label_continuation"
                 continue
             if key in values and any(
                 a["amount"] != b["amount"] for a, b in zip(values[key], cells, strict=True)

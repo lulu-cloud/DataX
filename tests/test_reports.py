@@ -303,7 +303,12 @@ def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "old_version",
-    ["pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3", "pymupdf-1.28.2.layout4"],
+    [
+        "pymupdf-1.28.2.layout2",
+        "pymupdf-1.28.2.layout3",
+        "pymupdf-1.28.2.layout4",
+        "pymupdf-1.28.2.layout5",
+    ],
 )
 def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_version):
     import gzip
@@ -398,3 +403,49 @@ def test_marker_near_entire_or_fractional_amount(
         assert not pair
     elif pair:
         assert pair[comparison]["raw"] == amount
+
+
+@pytest.mark.parametrize("tail", ["（万元）", "（美元）", "（%）", "同比增长率", ""])
+def test_vertical_label_suffix_in_same_box_as_aligned_amount(index, tmp_path, tail):
+    meta = json.loads(index.read_bytes())
+    path = Path(meta[0]["path"])
+    with pymupdf.open(path) as doc:
+        page = doc[0]
+        page.add_redact_annot((40, 230, 560, 550))
+        page.apply_redactions()
+        for y, row in (
+            (248, ["单位：元"]),
+            (276, ["项目", "2023年度", "2022年度"]),
+            (304, ["归属于母公司股东的净利润", "150", "100"]),
+            (317, [tail]),
+            (332, ["营业成本", "90", "70"]),
+        ):
+            for j, field in enumerate(row):
+                if field:
+                    page.insert_text(
+                        ((60, 330, 455)[j], y), field, fontname="china-s", fontsize=11
+                    )
+        for y in (258, 288, 320, 344):
+            page.draw_line((50, y), (540, y))
+        for x in (50, 212, 405, 540):
+            page.draw_line((x, 258), (x, 344))
+        doc.saveIncr()
+    meta[0]["pdf_sha256"] = digest(path.read_bytes())
+    index.write_bytes(encode(meta))
+    parsed = tmp_path / "parsed"
+    ingest(index, parsed, archive_authorized=True)
+    out = tmp_path / "out"
+    export(parsed, out, **DOC)
+    packet = json.loads((out / (DOCUMENT + ".json")).read_bytes())
+    metrics = {f["metric"]: f["value"] for f in packet["facts"]}
+    if tail:
+        assert "profit" not in metrics and "profit_yoy" not in metrics
+        local = query(parsed, facts=True, **DOC)
+        assert "ambiguous_label_continuation" in local["issues"].values()
+    else:
+        assert metrics["profit"] == "150" and metrics["profit_yoy"] == "50.000000"
+    if tail == "（美元）":
+        # The inherited currency cannot be trusted for later rows either.
+        assert "cost" not in metrics
+    else:
+        assert metrics["cost"] == "90"
