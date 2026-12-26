@@ -4,7 +4,9 @@ import json
 import platform
 import re
 import subprocess
+from collections import deque
 from contextlib import contextmanager
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,8 +16,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5, 6))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout7"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5, 6, 7))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout8"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -279,25 +281,41 @@ def explanations(page: dict) -> list:
     return result
 
 
-def _column_tail(history: list, left: float, width: float) -> bool:
+def _wrapped_prose(cells: list, left: float, width: float) -> bool:
+    """Extra spacing around a date or amount can split a line into several runs."""
+    return (
+        abs(cells[0][0] - left) <= 30
+        and cells[-1][1] - cells[0][0] >= width * 0.6
+        and all(b[0] - a[1] <= 12 for a, b in pairwise(cells))
+        and sum(len(re.findall("[一-龥]", cell[2])) for cell in cells) >= 12
+    )
+
+
+def _column_tail(history: deque, left: float, width: float) -> bool:
     """A tall cell can wrap around baselines occupied by other columns.
 
-    Look back through the intervening table rows, at most once per row.
-    Neither a short prefix nor a page footer closes a sentence. Never join
-    physical cells here: an ambiguous tail stays available as context.
+    Follow the closest matching column through both single and multi-cell
+    rows. Never join physical cells here: an ambiguous tail stays available
+    as context. Contiguous prose in a single column is handled by structure.
     """
-    if not history or len(history[-1]) == 1:
-        return False
-    for cells in reversed(history):
+    for distance, cells in enumerate(reversed(history)):
         x, end, raw = cells[-1]
         text = compact(raw)
         if len(cells) == 1:
-            return abs(x - left) <= 30 and not STOP.search(text)
+            if abs(x - left) <= 30:
+                return distance > 0 and not STOP.search(text)
+            if x < left < end:
+                return False
+            continue
+        if _wrapped_prose(cells, left, width):
+            return not STOP.search(text)
         # A short numbered subheading can look like a two-column table.
         # A bullet running to the right margin is still a possible wrap.
         if len(cells) == 2 and x < width * 0.3 and end < width * 0.8:
             label = compact(cells[0][2])
             if re.fullmatch(r"[\WA-Za-z0-9一二三四五六七八九十]{1,8}", label):
+                if left <= end + 30 and re.search("[一-龥]", text):
+                    return False
                 continue
             if label.endswith("适用") and text.endswith("不适用"):
                 return False
@@ -320,7 +338,8 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
     outline, passages = [], []
     section = "卷首"
     unfinished = False
-    history = []
+    # Retain a bounded run of neighboring rows, even on a very long table.
+    history = deque(maxlen=16)
     previous = None
     for p in pages:
         n = p["page"]
@@ -390,9 +409,9 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 unfinished or _column_tail(history, cells[0][0], p["size"][0])
             ):
                 part["continuation"] = True
-            if kind == "heading" or len(cells) == 1:
+            if kind == "heading":
                 history.clear()
-            if kind != "heading":
+            else:
                 history.append(p["rows"][part["last"] - 1][1])
             unfinished = (
                 kind == "text"

@@ -662,6 +662,104 @@ def test_split_list_heading_is_not_an_open_explanation(entry):
     assert ps[-1]["quality"] == "valid"
 
 
+@pytest.mark.parametrize("head_cells", [1, 3])
+@pytest.mark.parametrize("prefix", ["本期交", "本期委托代销产品的实际交"])
+@pytest.mark.parametrize("between", ["label", "amount", "sentence", "mixed"])
+@pytest.mark.parametrize("turn", [0, 1, 2])
+def test_one_cell_in_another_column_does_not_end_a_sentence(head_cells, prefix, between, turn):
+    cols = [None, None] if head_cells == 1 else ["项目", "20"]
+    labels = {"label": "成本", "amount": "25%", "sentence": "另见附注。", "mixed": "材料"}
+    rows = [line(*cols, None, None, prefix), line(labels[between])]
+    if between == "mixed":
+        rows.extend([line("采购", "10"), line(None, "运输")])
+    tail = line(None, None, None, None, "付进度与计划一致。")
+    tail[0][0] += 10
+    rows.append(tail)
+    pages = [page(*rows)] if not turn else [page(*rows[:turn]), page(*rows[turn:], n=2)]
+    _, ps = structure(source(), [], pages)
+    assert ps[-1]["quality"] == "insufficient"
+    assert pages[-1]["segments"][-1]["continuation"]
+    assert ps[-1]["text"] == tail[0][2]
+
+
+@pytest.mark.parametrize("columns", [("20", "10"), ("1", "项目")])
+def test_disjoint_left_cells_do_not_clear_the_right_column(columns):
+    p = page(
+        line(None, None, None, None, "实际交付"),
+        line(*columns),
+        line(None, None, None, None, "进度与计划一致。"),
+    )
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+
+
+def test_alternating_single_cell_columns_keep_both_open_prefixes():
+    p = page(
+        line("主要系材"),
+        line(None, None, None, "主要系供"),
+        line("料采购成本上升。"),
+        line(None, None, None, "应商结算周期变化。"),
+    )
+    _, ps = structure(source(), [], [p])
+    assert [e["quality"] for e in ps[-2:]] == ["insufficient"] * 2
+
+
+@pytest.mark.parametrize("turn", [0, 1, 2])
+def test_period_in_right_column_does_not_close_the_left_column(turn):
+    rows = [
+        line("其中某项产品的销售"),
+        line(None, None, None, "已经完成审计。"),
+        line("收入为若干万元。"),
+    ]
+    pages = [page(*rows)] if not turn else [page(*rows[:turn]), page(*rows[turn:], n=2)]
+    _, ps = structure(source(), [], pages)
+    assert ps[-1]["quality"] == "insufficient"
+    assert ps[1]["quality"] == "valid"
+
+
+def test_total_row_before_right_stub_does_not_block_new_body_on_the_left():
+    p = page(
+        line("合计", "25", "20"),
+        line(None, None, None, "个百分点"),
+        line("主营业务的分类说明"),
+        line("本公司的业务目前有两类。"),
+    )
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize("marker", ["1、", "1.", "(a)", "（二）"])
+def test_short_split_title_stops_lookback_before_complete_paragraph(marker):
+    p = page(
+        [[125, 155, "收入"]],
+        [[125, 140, marker], [153, 320, "合同履约及收入计量"]],
+        [[153, 498, "本期业务按合同约定定期结算。"]],
+    )
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        [[56, 516, "本公司新设分公司的初始登记年份为"], [521, 538, "2023"]],
+        [
+            [56, 372, "本公司新设分公司的初始登记年份为"],
+            [378, 430, "2023年"],
+            [436, 539, "注册资本为"],
+        ],
+    ],
+)
+@pytest.mark.parametrize("terminated", [False, True])
+def test_tightly_spaced_full_width_prose_split_into_cells(runs, terminated):
+    row = [cell[:] for cell in runs]
+    if terminated:
+        row[-1][-1] += "。"
+    p = page(row, line("项目的执行时间另行确定。" if terminated else "年内完成备案登记。"))
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == ("valid" if terminated else "insufficient")
+
+
 @pytest.mark.parametrize("conflict", ["以美元列示", "第一季度", "截至6月30日", "1-3月"])
 def test_contradictions_after_header_stop_inheritance(conflict):
     m, _ = metrics(
