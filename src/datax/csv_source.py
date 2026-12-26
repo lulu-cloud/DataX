@@ -282,6 +282,13 @@ def _records(data: bytes) -> Iterator[tuple[int, int, bytes, dict]]:
 
 
 def parse(file: CsvInput, imported: datetime) -> tuple[bytes, list[dict]]:
+    """Parse the original Phase 3A calendar without changing its immutable definition."""
+    return _parse_window(file, imported, START, END, SESSIONS)
+
+
+def _parse_window(
+    file: CsvInput, imported: datetime, first: date, last: date, sessions: tuple[str, ...]
+) -> tuple[bytes, list[dict]]:
     """Retain header, in-window records and undatable records, byte for byte."""
     imported = in_utc(imported)
     known = [
@@ -301,12 +308,12 @@ def parse(file: CsvInput, imported: datetime) -> tuple[bytes, list[dict]]:
             if not row:
                 raise ValueError("malformed_row")
             day = _day(row["trade_date"])
-            if not START <= day <= END:
+            if not first <= day <= last:
                 continue
             bar["day"] = day.isoformat()
             if len(row) == 1:
                 raise ValueError("malformed_row")
-            if bar["day"] not in SESSIONS:
+            if bar["day"] not in sessions:
                 raise ValueError("not_session")
             _validate(file, row, day, when, bar)
         except ValueError as exc:

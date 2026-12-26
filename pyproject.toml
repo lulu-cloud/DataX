@@ -6,10 +6,16 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = ["pydantic>=2.10,<3"]
 
+[project.optional-dependencies]
+reports = [
+    "pymupdf==1.28.2",
+]
+
 [dependency-groups]
 dev = [
     "duckdb>=1.5.5,<2",
     "fsspec>=2025.2,<2027",
+    "pymupdf==1.28.2",
     "pytest>=8,<10",
     "ruff>=0.11,<1",
 ]
@@ -24,6 +30,7 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "README.md" },
     { file = "src/datax/**/*.py" },
+    { file = "src/datax/reports/*.swift" },
 ]
 
 [tool.pytest.ini_options]

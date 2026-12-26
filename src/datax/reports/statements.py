@@ -1,0 +1,295 @@
+"""Recognise a deliberately narrow set of consolidated statement layouts."""
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+from .source import Source, compact
+
+TITLE = re.compile(
+    r"^(?:\d+、)?(?:未经审计)?(合并(?:及公司)?|母公司|公司|本行)?"
+    r"(?:年初到报告期末)?(资产负债|利润|现金流量|所有者权益变动|股东权益变动)表"
+    r"(?:–按中国会计准则编制)?([（(]续[）)])?$"
+)
+UNITS = {"元": 1, "万元": 10_000, "百万元": 1_000_000, "亿元": 100_000_000}
+VALUE = re.compile(r"(?:(?:\d{1,3}(?:,\d{3})+)|\d+)(?:\.\d{1,6})?")
+BALANCE = {"receivables", "inventory", "contract_liabilities"}
+LABELS = {
+    "revenue": "营业收入",
+    "cost": "营业成本",
+    "profit": "归母净利润",
+    "adjusted_profit": "扣非归母净利润",
+    "net_profit": "净利润（含少数股东）",
+    "rd": "研发费用",
+    "operating_cash_flow": "经营活动产生的现金流量净额",
+    "capex": "购建固定资产等支付的现金（流出额）",
+    "net_interest_income": "利息净收入",
+    "receivables": "应收账款",
+    "inventory": "存货",
+    "contract_liabilities": "合同负债",
+}
+PATTERNS = {
+    "资产负债": {
+        "receivables": "应收账款$",
+        "inventory": "存货$",
+        "contract_liabilities": "合同负债$",
+    },
+    "利润": {
+        "revenue": "营业收入(?:合计)?$",
+        "cost": "营业成本$",
+        "rd": "研发费用$",
+        "net_interest_income": "(?:利息净收入|净利息收入)$",
+        "net_profit": r"净利润(?:$|[（(])",
+        "profit": "(?:归属于母公司(?:股东|所有者)的净利润|本行股东的净利润)",
+    },
+    "现金流量": {
+        "operating_cash_flow": "经营活动产生的现金流量净额",
+        "capex": "购建固定资产(?:、无形资产和其他长期资产|和其他资产)所?支付的现金",
+    },
+}
+
+
+def number(raw: str) -> Decimal | None:
+    value = raw.strip().replace("−", "-").replace("－", "-")
+    negative = value.startswith("-") or value.startswith("(") and value.endswith(")")
+    if value.startswith("-"):
+        value = value[1:]
+    elif negative:
+        value = value[1:-1]
+    if not VALUE.fullmatch(value) or len(value.partition(".")[0].replace(",", "")) > 16:
+        return None
+    return Decimal(value.replace(",", "")) * (-1 if negative else 1)
+
+
+@dataclass(frozen=True)
+class Row:
+    page: int
+    i: int
+    cells: list
+    valid: bool
+
+    @property
+    def text(self) -> str:
+        return "|".join(compact(c[2]) for c in self.cells)
+
+    def position(self, src: Source) -> str:
+        return f"{src.locator(self.page)}&row={self.i}"
+
+
+@dataclass(frozen=True)
+class Columns:
+    title: str
+    unit: str
+    header: list[str]
+    centers: list[float]
+    indexes: tuple[int, int]
+    comparison: str
+
+
+def period_matches(
+    src: Source, name: str, context: str, labels: list[str], relative: bool
+) -> bool:
+    """Reject contradictory explicit periods, even if the column years look right."""
+    end = src.effective
+    if end is None:
+        return False
+    for year, month, day in re.findall(r"(20\d\d)年(\d{1,2})月(\d{1,2})日", context):
+        expected = end
+        if int(year) != end.year:
+            expected = (
+                date(end.year - 1, 12, 31)
+                if name == "资产负债"
+                else end.replace(year=end.year - 1)
+            )
+        if (int(year), int(month), int(day)) != (expected.year, expected.month, expected.day):
+            return False
+    if name == "资产负债":
+        if relative:
+            return True
+        dates = [(int(m), int(d)) for m, d in re.findall(r"(\d{1,2})月(\d{1,2})日", context)]
+        return dates[-len(labels) :] == [(end.month, end.day), (12, 31)] * (len(labels) // 2)
+    for start, month in re.findall(r"(\d+)[-—至](\d+)月", context):
+        if (int(start), int(month)) != (1, end.month) and not (
+            len(labels) == 4 and src.period.endswith("Q3") and start == "7" and month == "9"
+        ):
+            return False
+    periods = re.findall(r"20\d\d年(第一季度|第二季度|第三季度|前三季度|半年度|度)", context)
+    expected = {"Q1": "第一季度", "Q3": "前三季度", "H1": "半年度", "FY": "度"}
+    if any(value != expected[src.period[4:]] for value in periods):
+        return False
+    positive = {
+        "Q1": r"第一季度|1[-至—]3月|三个月|3个月",
+        "Q3": r"年初到报告期末|1[-至—]9月|前三季度|九个月",
+        "H1": r"半年度|1[-至—]6月|六个月|6个月",
+        "FY": r"年度|1[-至—]12月",
+    }
+    return (relative and not src.period.endswith("Q3")) or bool(
+        re.search(positive[src.period[4:]], context)
+    )
+
+
+def columns(src: Source, group: list[Row], name: str) -> Columns | None:
+    """Prove currency, unit, scope, period and comparison before reading values."""
+    title = group[0].text
+    year = src.period[:4]
+    prev = str(int(year) - 1)
+    head = group[:10]
+    units = set()
+    years, centers = [], []
+    relative = False
+    for row in head:
+        text = row.text
+        if "单位" in text:
+            units.update(re.findall(r"(?:人民币|单位[:：])(百万元|亿元|万元|元)", text))
+        labels = [compact(c[2]) for c in row.cells]
+        years = [v[:4] for v in labels if re.match(r"^20\d\d年", v)]
+        relative = (
+            labels[-2:] in (["期末余额", "上年年末余额"], ["期末余额", "期初余额"])
+            if name == "资产负债"
+            else labels[-2:] in (["本期发生额", "上期发生额"], ["本期金额", "上期金额"])
+        )
+        if len(years) >= 2 or relative:
+            count = 2 if relative else len(years)
+            centers = [(c[0] + c[1]) / 2 for c in row.cells[-count:]]
+            end = group.index(row) + 1
+            if len(years) == 4 or labels[-1] in (year + "年", prev + "年"):
+                end += 1
+            break
+    if not centers or len(units) != 1 or not all(r.valid for r in head[:end]):
+        return None
+    context = "/".join(r.text for r in head[:end])
+    if re.search("美元|港元|欧元|调整前|调整后|重述前|重述后", context):
+        return None
+    if not period_matches(src, name, context, labels[-count:], relative):
+        return None
+    comparison = (
+        ("期初" if "期初余额" in context else "上年末") if name == "资产负债" else "上年同期"
+    )
+    choices = (0, 1)
+    if "及公司" in title:
+        if years != [year, prev, year, prev] or "本集团|本行" not in context:
+            return None
+    elif len(years) == 4 and src.period.endswith("Q3") and name == "利润":
+        if years == [year, year, prev, prev] and "7至9月|1至9月|7至9月|1至9月" in context:
+            choices = (1, 3)
+        elif not (years == [year, prev, year, prev] and "1-9月期间|7-9月期间" in context):
+            return None
+    elif years != [year, prev] and not relative:
+        return None
+    return Columns(
+        title, units.pop(), [r.position(src) for r in head[:end]], centers, choices, comparison
+    )
+
+
+def pair(src: Source, col: Columns, row: Row, metric: str, start: Row) -> list | None:
+    count = len(col.centers)
+    # In a group/bank combined table, only group attributable profit is filled.
+    if metric == "profit" and "及公司" in col.title and len(row.cells) == 3:
+        count = 2
+    if len(row.cells) < count or not row.valid:
+        return None
+    cells = []
+    for idx in col.indexes:
+        i = len(row.cells) - count + idx
+        left, right, raw = row.cells[i]
+        amount = number(raw)
+        if amount is None:
+            return None
+        # A missing cell must not shift an adjacent note or a single-period figure
+        # into one of the selected columns.
+        distance = min(
+            abs(center - col.centers[idx]) for k, center in enumerate(col.centers) if k != idx
+        )
+        if abs((left + right) / 2 - col.centers[idx]) >= distance / 2:
+            return None
+        if metric == "capex":
+            amount = abs(amount)
+        cells.append(
+            {
+                "amount": format(amount * UNITS[col.unit], "f"),
+                "unit": col.unit,
+                "raw": raw,
+                "page": row.page,
+                "section": col.title,
+                "locator": f"{row.position(src)}&column={i + 1}",
+                "label_at": start.position(src),
+                "headers": col.header,
+                "comparison": col.comparison,
+            }
+        )
+    return cells
+
+
+def identify(group: list[Row], index: int, name: str) -> str | None:
+    row = group[index]
+    first = compact(row.cells[0][2])
+    if (
+        name == "利润"
+        and first == "母公司股东"
+        and index
+        and group[index - 1].text in ("净利润归属于：", "净利润归属于:")
+    ):
+        return "profit"
+    label = re.sub(r"^(?:[一二三四五六七八九十]+、|1[.．]|其中[:：]|减[:：])", "", first)
+    if (name == "现金流量" or label.startswith("归属于母公司")) and len(row.cells) == 1:
+        # A label can span two baselines on opposite sides of the numeric row.
+        for nxt in group[index + 1 : index + 3]:
+            if (
+                nxt.page == row.page
+                and number(nxt.cells[0][2]) is None
+                and abs(nxt.cells[0][0] - row.cells[0][0]) < 50
+            ):
+                label += compact(nxt.cells[0][2])
+    for key, pat in PATTERNS[name].items():
+        if re.match(pat, label):
+            return key
+    return None
+
+
+def statements(src: Source, rows: list[Row]) -> tuple[dict, dict]:
+    groups = []
+    for i, r in enumerate(rows):
+        if m := TITLE.fullmatch(r.text):
+            groups.append((i, m))
+    values, issues = {}, {}
+    invalid = set()
+    for j, (i, m) in enumerate(groups):
+        name = m[2]
+        if not (m[1] or "").startswith("合并") or name not in PATTERNS:
+            continue
+        stop = groups[j + 1][0] if j + 1 < len(groups) else len(rows)
+        group = [r for r in rows[i : min(stop, i + 190)] if r.page <= rows[i].page + 2]
+        col = columns(src, group, name)
+        if not col:
+            issues[group[0].position(src)] = "ambiguous_headers"
+            continue
+        for k, row in enumerate(group):
+            key = identify(group, k, name)
+            if not key:
+                continue
+            cells = pair(src, col, row, key, row)
+            if (
+                not cells
+                and len(row.cells) == 1
+                and k + 1 < len(group)
+                and group[k + 1].page == row.page
+                and (
+                    number(group[k + 1].cells[0][2]) is not None
+                    or re.match(
+                        r"^[（(]附注|^(?:长期资产)?(?:所)?支付的现金", group[k + 1].text
+                    )
+                )
+            ):
+                cells = pair(src, col, group[k + 1], key, row)
+            if not cells:
+                continue
+            if key in values and any(
+                a["amount"] != b["amount"] for a, b in zip(values[key], cells, strict=True)
+            ):
+                invalid.add(key)
+                issues[key] = "conflicting_cells"
+            values[key] = cells
+    for key in invalid:
+        del values[key]
+    return values, issues

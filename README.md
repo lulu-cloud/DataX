@@ -4,7 +4,18 @@ DataX 是独立的数据与指标平台，首个目标领域是股票市场。�
 
 例如，今天缺少收盘价，数据源只返回几个月前的前收。DataX 应标明观测日期和回退原因，严格查询不能把这个价格当作今天的收盘。之后补齐数据，昨天的研究引用仍应指向原来的版本。
 
-**[Phase 2 已由负责人验收](docs/reviews/phase-02.md)。[Phase 3A](docs/phase-03a.md) 已用只读历史 CSV 验证沪深股票日线接入、按证券分区、历史查询及原始行定位。** 本仓库只包含合成样例。正式评审与剩余限制见[当前进度](docs/STATUS.md)。
+**[Phase 6A](docs/phase-06a.md) 已完成本地离线验证，独立评审状态见[当前进度](docs/STATUS.md)。** 本仓库只包含合成样例。第四轮按授权暂时调整顺序，不改变原[路线](docs/ROADMAP.md)的验收门槛。
+
+## 从合并利润表追到原始单元格
+
+在 Python 3.12 环境从根目录运行。示例在临时目录生成合成中文 PDF，自动清理。合并收入增长 20%，同期毛利率从 30% 降至 25%。程序读出原始 120 万元及物理页、行、列，区分母公司和合并口径。
+
+```bash
+uv sync --locked
+uv run --locked python -m datax.reports.demo
+```
+
+[解析、查询、按需核验和 JSON 包](docs/phase-06a.md) · [披露前后行情示例和交易日历](docs/report-market.md) · [试验边界](docs/adr/0006-report-exchange.md)
 
 ## 从磁盘 CSV 到原始行回放
 

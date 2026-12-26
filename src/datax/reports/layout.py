@@ -1,0 +1,316 @@
+"""Local extraction. Page, row, cell and paragraph numbers are always one-based."""
+
+import json
+import platform
+import re
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pymupdf as pdf
+
+from datax._objects import IntegrityError
+
+from .source import Source, compact
+
+PARSER = f"pymupdf-{pdf.VersionBind}.layout2"
+DPI = 144
+SPARSE = 50
+TITLE = re.compile(
+    r"^(第[一二三四五六七八九十百\d]+[章节篇部]|[一二三四五六七八九十]+、"
+    r"|[（(][一二三四五六七八九十]+[）)]|\d+[\.)、]\D)"
+)
+STOP = re.compile(r"[；。！？：:;][”）]?$")
+SPLIT = 960
+
+
+@contextmanager
+def vision(enabled: bool):
+    if not enabled:
+        yield None
+        return
+    if platform.system() != "Darwin":
+        raise RuntimeError("Vision OCR requires macOS")
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "vision"
+        subprocess.run(
+            ["swiftc", Path(__file__).with_name("vision.swift"), "-o", binary],
+            check=True,
+            timeout=120,
+        )
+        yield binary
+
+
+def recognize(page: pdf.Page, binary: Path) -> dict:
+    # The OCR worker receives pixels, has no API credentials and cannot choose a path.
+    if page.rect.get_area() * (DPI / 72) ** 2 > 12_000_000:
+        return {"failure": "raster_budget"}
+    try:
+        png = page.get_pixmap(dpi=DPI, alpha=False).tobytes("png")
+        run = subprocess.run([binary], input=png, capture_output=True, timeout=90, check=True)
+        data = json.loads(run.stdout)
+        return {"engine": "Vision", "os": platform.mac_ver()[0], "dpi": DPI, **data}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        return {"failure": type(e).__name__}
+
+
+def rows(page: pdf.Page) -> list:
+    """MuPDF sometimes splits a financial row into a block per column."""
+    blocks = page.get_text("dict", flags=pdf.TEXTFLAGS_TEXT)["blocks"]
+    spans = sorted(
+        (s["origin"][1], s["bbox"][0], s["bbox"][2], s["size"], s["text"])
+        for block in blocks
+        if block["type"] == 0
+        for line in block["lines"]
+        for s in line["spans"]
+        if s["text"].strip()
+    )
+    groups = []
+    for s in spans:
+        if groups and s[0] - groups[-1][0][0] < 4.75:
+            groups[-1].append(s)
+        else:
+            groups.append([s])
+    output = []
+    for group in groups:
+        cells = []
+        for _, left, right, size, text in sorted(group, key=lambda span: span[1]):
+            if cells and left - cells[-1][1] < max(2, size / 2):
+                cells[-1][1] = max(cells[-1][1], right)
+                cells[-1][2] += text
+            else:
+                cells.append([left, right, text])
+        output.append(
+            [round(group[0][0], 2), [[round(x, 2), round(r, 2), text] for x, r, text in cells]]
+        )
+    return output
+
+
+def inspect(page: pdf.Page, binary: Path | None) -> dict:
+    n = page.number + 1
+    pdf.TOOLS.reset_mupdf_warnings()
+    errors = []
+    content, images = [], []
+    try:
+        content = rows(page)
+        images = [
+            [round(c, 2) for c in box]
+            for kind, box in page.get_bboxlog()
+            if kind == "fill-image"
+        ]
+    except (RuntimeError, ValueError, pdf.mupdf.FzErrorBase) as exc:
+        errors.append(type(exc).__name__)
+    warnings = pdf.TOOLS.mupdf_warnings(reset=True)
+    if warnings:
+        errors.append("pdf_warning")
+    text = "".join(compact(c[2]) for _, cells in content for c in cells)
+    garbled = text.count("\ufffd")
+    sparse = len(text) < SPARSE
+    ocr = None
+    if sparse or garbled or errors:
+        if binary is not None:
+            ocr = recognize(page, binary)
+        else:
+            errors.append("unreadable_or_sparse:ocr_not_requested")
+    return {
+        "page": n,
+        "size": [page.rect.width, page.rect.height],
+        "rows": content,
+        "images": images,
+        "characters": len(text),
+        "replacement_count": garbled,
+        "sparse": sparse,
+        "ocr": ocr,
+        "errors": errors,
+        "warning_count": warnings.count("\n") + bool(warnings),
+        "warning": warnings[:300],
+        "quality": "insufficient" if errors or sparse or garbled else "valid",
+    }
+
+
+@contextmanager
+def quiet():
+    # MuPDF emits many identical messages on one damaged supplemental PDF.
+    tools = pdf.TOOLS
+    previous = tools.mupdf_display_errors(), tools.mupdf_display_warnings()
+    tools.mupdf_display_errors(False)
+    tools.mupdf_display_warnings(False)
+    try:
+        yield
+    finally:
+        tools.reset_mupdf_warnings()
+        tools.mupdf_display_errors(previous[0])
+        tools.mupdf_display_warnings(previous[1])
+
+
+def parse(src: Source, raw: bytes, binary: Path | None, appendix_budget: int) -> dict:
+    with quiet(), pdf.open(stream=raw, filetype="pdf") as doc:
+        if doc.needs_pass or len(doc) != src.pages:
+            raise IntegrityError("locked PDF or page count mismatch")
+        bookmarks = doc.get_toc()
+        pages = []
+        for page in doc:
+            if pages and pages[-1]["warning_count"] >= 1000:
+                # Adjacent pages sharing the same malformed xref can generate
+                # millions of identical diagnostics. Record the unparsed tail.
+                break
+            p = inspect(page, binary if src.primary or appendix_budget > 0 else None)
+            pages.append(p)
+            if p["ocr"]:
+                appendix_budget -= 1
+    identity = src.identity(pages)
+    outline, passages = structure(src, bookmarks, pages)
+    return {
+        "parser": PARSER,
+        "bookmarks": bookmarks,
+        "skipped": src.pages - len(pages),
+        "pages": pages,
+        "identity": identity,
+        "outline": outline,
+        "passages": passages,
+        "bytes": len(raw),
+    }
+
+
+def heading(text: str, bookmarks: dict[str, int]) -> int:
+    if not 2 <= len(text) <= 60 or ".." in text or "……" in text or STOP.search(text):
+        return 0
+    if text in bookmarks:
+        return bookmarks[text]
+    if text in ("目录", "重要提示", "管理层讨论与分析", "管理层分析与讨论"):
+        return 1
+    if TITLE.match(text) and not re.search(r"(?:，|,|\d{3,}$)", text):
+        if text[0] == "第":
+            return 1
+        return 2 if "、" in text else 3
+    return 0
+
+
+def explanations(page: dict) -> list:
+    """Conservative single-column recovery in quarterly variance tables.
+
+    Rows can contain unrelated monetary columns and a tall merged explanation
+    cell. Never concatenate the numeric columns into a management statement.
+    """
+    result = []
+    header = left = last_y = None
+    selected = []
+    for i, (y, cells) in enumerate(page["rows"], 1):
+        x, _, text = cells[-1]
+        text = text.strip()
+        if compact(text) in ("主要原因", "变动原因说明") and x > page["size"][0] / 2:
+            header = i
+            selected = []
+            continue
+        if not header or x < page["size"][0] * 0.45 or not re.search("[一-龥]", text):
+            continue
+        if not selected or abs(x - left) > 5 or y - last_y > 30:
+            selected = []
+            if not re.match(r"^(?:\d{1,2}[、）)]|主要(?:系|为|是))", text):
+                continue
+            left = x
+        selected.append((i, len(cells), text))
+        last_y = y
+        if text.endswith("。"):
+            sentence = "".join(c[2] for c in selected)
+            if 12 <= len(sentence) <= SPLIT:
+                result.append(
+                    {
+                        "first": selected[0][0],
+                        "last": i,
+                        "text": sentence,
+                        "kind": "explanation",
+                        "section": "主要会计数据变动原因（说明栏）",
+                        "header_row": header,
+                        "origin_cells": [[rn, col] for rn, col, _ in selected],
+                    }
+                )
+            selected = []
+    return result
+
+
+def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, list]:
+    # Keep the untouched page-local rows for exact expansion. Join only adjacent
+    # prose; an aligned row with several cells is never appended to a sentence.
+    by_page = {}
+    for level, name, n in bookmarks:
+        by_page.setdefault(n, {})[compact(name)] = level
+    outline, passages = [], []
+    section = "卷首"
+    unfinished = False
+    for p in pages:
+        n = p["page"]
+        parts = []
+        for i, (y, cells) in enumerate(p["rows"], 1):
+            line = " ".join(c[2].strip() for c in cells)
+            key = compact(line)
+            single = len(cells) == 1
+            level = heading(key, by_page.get(n, {})) if single else 0
+            if level:
+                section = line[:150]
+                outline.append({"section": section, "page": n, "level": level})
+            kind = "heading" if level else ("text" if single else "row")
+            if (
+                y < 42
+                or y > p["size"][1] - 28
+                or y < 78
+                and ("报告" in key or "股份有限公司" in key)
+                or y > p["size"][1] - 85
+                and re.fullmatch(r"[-—]?\d+(?:/\d+)?[-—]?", key)
+            ):
+                kind = "margin"
+            if (
+                kind == "text"
+                and parts
+                and parts[-1]["kind"] == "text"
+                and y - p["rows"][i - 2][0] < 32
+                and not STOP.search(parts[-1]["text"])
+                and abs(cells[0][0] - p["rows"][i - 2][1][0][0]) <= 30
+                and len(parts[-1]["text"]) + len(line) <= SPLIT
+            ):
+                parts[-1]["text"] += line
+                parts[-1]["last"] = i
+            else:
+                parts.append(
+                    {"section": section, "text": line, "kind": kind, "first": i, "last": i}
+                )
+        # Do not silently join pages. Keep both physical locations, mark both
+        # halves unsuitable for citation, and expose adjacent rows on request.
+        for part in parts:
+            kind = part["kind"]
+            if kind == "margin":
+                continue
+            if kind == "text" and unfinished:
+                part["continuation"] = True
+            unfinished = (
+                kind == "text" and not STOP.search(part["text"]) and len(part["text"]) >= 12
+            )
+            if unfinished:
+                part["incomplete"] = True
+        if src.period.endswith(("Q1", "Q3")) and n <= 6:
+            parts += explanations(p)
+            parts.sort(key=lambda item: item["first"])
+        p["segments"] = parts
+        for j, part in enumerate(parts, 1):
+            quality = p["quality"]
+            if (
+                part["kind"] not in ("text", "explanation")
+                or len(part["text"]) > 1200
+                or part.get("incomplete")
+                or part.get("continuation")
+                or not STOP.search(part["text"])
+            ):
+                quality = "insufficient"
+            passages.append(
+                {
+                    "ref": f"{src.ref}.p{n}.{j}",
+                    "page": n,
+                    "paragraph": j,
+                    "section": part["section"],
+                    "text": part["text"],
+                    "locator": f"{src.locator(n)}&paragraph={j}",
+                    "quality": quality,
+                }
+            )
+    return outline, passages
