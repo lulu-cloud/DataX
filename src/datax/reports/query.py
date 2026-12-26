@@ -116,7 +116,7 @@ def query(
     }
     result = {
         "snapshot": digest(encode(m)),
-        "legacy_audit_only": m["parser"] == LEGACY,
+        "legacy_audit_only": m["parser"] in LEGACY,
         "retrospective_only": True,
         "cutoff": cutoff.isoformat(),
     }
@@ -146,7 +146,7 @@ def query(
         raise ValueError("document or parser mismatch")
     if locate:
         result["origin"] = _expand(src, data, locate, raw_authorized)
-    elif m["parser"] == LEGACY:
+    elif m["parser"] in LEGACY:
         raise LookupError("legacy snapshot for raw position audit only; re-parse to query")
     elif data["state"] != "primary":
         raise LookupError("not an identity-verified primary; raw audit only")

@@ -301,16 +301,15 @@ def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
     assert not (tmp_path / "out" / "COMMIT").exists()
 
 
-def test_layout2_is_readable_only_for_locating_archived_sources(parsed, tmp_path):
+@pytest.mark.parametrize("old_version", ["pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3"])
+def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_version):
     import gzip
-
-    from datax.reports.layout import LEGACY
 
     meta = manifest(parsed)
     item = meta["documents"][DOCUMENT]
     raw = (parsed / "objects" / item["sha256"]).read_bytes()
     obj = json.loads(gzip.decompress(raw))
-    obj["parser"] = meta["parser"] = LEGACY
+    obj["parser"] = meta["parser"] = old_version
     old = gzip.compress(encode(obj))
     item["sha256"] = digest(old)
     (parsed / "objects" / digest(old)).write_bytes(old)

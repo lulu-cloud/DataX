@@ -14,8 +14,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = "pymupdf-1.28.2.layout2"
-PARSER = f"pymupdf-{pdf.VersionBind}.layout3"
+LEGACY = frozenset(("pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3"))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout4"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -56,11 +56,11 @@ def recognize(page: pdf.Page, binary: Path) -> dict:
         return {"failure": type(e).__name__}
 
 
-def rows(text_page: pdf.TextPage) -> list:
+def rows(text_page: pdf.TextPage, markers: list[int] | None = None) -> list:
     """MuPDF sometimes splits a financial row into a block per column."""
     blocks = text_page.extractDICT()["blocks"]
     spans = sorted(
-        (s["origin"][1], s["bbox"][0], s["bbox"][2], s["size"], s["text"])
+        (s["origin"][1], s["bbox"][0], s["bbox"][2], s["size"], s["text"], s["flags"])
         for block in blocks
         if block["type"] == 0
         for line in block["lines"]
@@ -76,7 +76,12 @@ def rows(text_page: pdf.TextPage) -> list:
     output = []
     for group in groups:
         cells = []
-        for _, left, right, size, text in sorted(group, key=lambda span: span[1]):
+        if markers is not None and any(
+            flags & pdf.TEXT_FONT_SUPERSCRIPT and compact(text).isdigit()
+            for *_, text, flags in group
+        ):
+            markers.append(len(output) + 1)
+        for _, left, right, size, text, _ in sorted(group, key=lambda span: span[1]):
             if cells and left - cells[-1][1] < max(2, size / 2):
                 cells[-1][1] = max(cells[-1][1], right)
                 cells[-1][2] += text
@@ -93,13 +98,14 @@ def inspect(page: pdf.Page, binary: Path | None) -> dict:
     pdf.TOOLS.reset_mupdf_warnings()
     errors = []
     content, images = [], []
+    markers = []
     disagreement = False
     try:
         # /ActualText is an accessibility replacement. Some tagged PDFs reuse
         # unrelated numbers from a different physical page without warnings.
         glyphs = page.get_textpage(flags=pdf.TEXTFLAGS_TEXT | pdf.TEXT_IGNORE_ACTUALTEXT)
         tagged = page.get_textpage(flags=pdf.TEXTFLAGS_TEXT)
-        content = rows(glyphs)
+        content = rows(glyphs, markers)
         # The plain-text view can contain substitutions absent from the
         # positioned spans. Conversely a moved cell can leave plain text intact.
         disagreement = compact(glyphs.extractText()) != compact(
@@ -130,6 +136,7 @@ def inspect(page: pdf.Page, binary: Path | None) -> dict:
         "page": n,
         "size": [page.rect.width, page.rect.height],
         "rows": content,
+        "superscript_rows": markers,
         "images": images,
         "characters": len(text),
         "replacement_count": garbled,
@@ -190,6 +197,9 @@ def parse(src: Source, raw: bytes, binary: Path | None, appendix_budget: int) ->
 def heading(text: str, bookmarks: dict[str, int]) -> int:
     if not 2 <= len(text) <= 60 or ".." in text or "……" in text or STOP.search(text):
         return 0
+    ordinal = re.match(r"^\d{1,2}(?:\.\d{1,2}){1,3}(?=[一-龥]|20\d\d年)", text)
+    if ordinal and "，" not in text:
+        return ordinal[0].count(".") + 1
     if text in bookmarks:
         return bookmarks[text]
     if text in ("目录", "重要提示", "管理层讨论与分析", "管理层分析与讨论"):
@@ -211,6 +221,9 @@ def explanations(page: dict) -> list:
     header = left = last_y = None
     selected = []
     for i, (y, cells) in enumerate(page["rows"], 1):
+        if i in page.get("superscript_rows", []):
+            selected = []
+            continue
         x, _, text = cells[-1]
         text = text.strip()
         if compact(text) in ("主要原因", "变动原因说明") and x > page["size"][0] / 2:
@@ -269,7 +282,10 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 in_notes = True
             level = heading(key, by_page.get(n, {})) if single and not in_notes else 0
             if level:
-                section = line[:150]
+                # Preserve the native row. Separate a heading number from the
+                # following year in its display title, never as quoted prose.
+                display = re.sub(r"^(\d{1,2}(?:\.\d{1,2}){1,3})(?=20\d\d年)", r"\1 ", line)
+                section = display[:150]
                 outline.append({"section": section, "page": n, "level": level})
             kind = "heading" if level else ("text" if single else "row")
             if (
@@ -283,6 +299,8 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 kind = "margin"
             elif in_notes:
                 kind = "footnote"
+            elif i in p.get("superscript_rows", []) or re.search(r"[。！？]\d{1,2}$", key):
+                kind = "note_marker"
             if (
                 kind == "text"
                 and parts
@@ -314,7 +332,14 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
             if unfinished:
                 part["incomplete"] = True
         if src.period.endswith(("Q1", "Q3")) and n <= 6:
-            parts += explanations(p)
+            reasons = explanations(p)
+            covered = {r for item in reasons for r, _ in item["origin_cells"]}
+            for part in parts:
+                if part["kind"] == "text" and any(
+                    part["first"] <= r <= part["last"] for r in covered
+                ):
+                    part["covered_by_explanation"] = True
+            parts += reasons
             parts.sort(key=lambda item: item["first"])
         p["segments"] = parts
         for j, part in enumerate(parts, 1):
@@ -326,6 +351,8 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 or re.match(
                     r"^(?:百万元|万元|亿元|元|个百分点)[，。、；：]", compact(part["text"])
                 )
+                or re.search(r"\d20\d\d年", compact(part["text"]))
+                or part.get("covered_by_explanation")
                 or part.get("incomplete")
                 or part.get("continuation")
                 or not STOP.search(part["text"])

@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass
-from datetime import date
 from decimal import Decimal
 
 from .source import Source, compact
@@ -98,6 +97,12 @@ MEASURE = re.compile(
     r"(?:\|?币种[:：]人民币)?(?:\|?审计类型[:：](?:未经审计|经审计))?"
 )
 HEADER_PREFIX = re.compile(r"项目|资产|负债和所有者权益|附注[一二三四五六七八九十]*")
+CURRENCY_CONFLICT = re.compile(
+    r"币种[：:](?!人民币)|美元|欧元|港币|港元|日元|英镑|以(?!人民币)[^|]+列示"
+)
+NEW_SCOPE = re.compile(
+    r"(?:^|\|)(?:截至|以[^|]+?列示|第.{1,2}季度(?:$|\|)|\d{1,2}月?[-—–至到]\d{1,2}月)"
+)
 RESTART = re.compile(
     r"(?:^|\|)单位|单位[:：]|[货金](?:币|额)单位|币种|本集团\|本行|"
     r"本期(?:发生额|金额)|上期(?:发生额|金额)|期末余额|期初余额|上年年末余额|"
@@ -109,65 +114,92 @@ YEAR_LABEL = re.compile(
 )
 
 
+def flow_label(period: str, year: int, text: str) -> bool:
+    suffix = {"FY": "度", "H1": "半年度", "Q1": "第[1一]季度", "Q3": "前三季度"}[period]
+    month = {"FY": 12, "H1": 6, "Q1": 3, "Q3": 9}[period]
+    return bool(re.fullmatch(rf"{year}年(?:{suffix}|1月?[-—至]0?{month}月)", text))
+
+
+def preamble(src: Source, name: str, title: str, row: Row) -> str | None:
+    """Each line before the amount columns must have a known role."""
+    t = row.text
+    end = src.effective
+    if end is None:
+        return None
+    year, month, day = end.year, end.month, end.day
+    kind = src.period[4:]
+    if (
+        t in {"币种：人民币", "币种:人民币", f"编制单位：{src.legal_name}"}
+        or t.replace("|", "") == f"{row.page}/{src.pages}"
+    ):
+        return "metadata"
+    report = {"FY": "年?年度", "H1": "年?半年度", "Q1": "年第一季度", "Q3": "年第三季度"}[kind]
+    if row.i <= 3 and re.fullmatch(
+        rf"{re.escape(src.legal_name)}{year}{report}报告(?:全文)?", t
+    ):
+        return "masthead"
+    if t == "本集团|本行" and "及公司" in title:
+        return "group"
+    point = rf"(?:截至)?(?:{year}年)?0?{month}月0?{day}日"
+    if name == "资产负债":
+        return "period" if re.fullmatch(point, t) else None
+    if flow_label(kind, year, t):
+        return "period"
+    if kind == "Q3" and name == "利润" and t == "项目|1-9月期间|7-9月期间":
+        return "quarter_split"
+    # Banks may repeat an end date over both cumulative and quarterly columns.
+    span = {3: "三", 6: "六", 9: "九", 12: "十二"}[month]
+    duration = "年度" if kind == "FY" else rf"(?:{span}|{month})个月(?:期间)?"
+    parts = t.split("|")
+    if len(parts) in (1, 2) and all(re.fullmatch(point + "止" + duration, v) for v in parts):
+        return "period"
+    if kind == "Q3" and len(parts) == 2 and all(re.fullmatch(point + "止", v) for v in parts):
+        return "end_date"
+    return None
+
+
 def period_matches(
-    src: Source, name: str, context: str, labels: list[str], relative: bool
+    src: Source,
+    name: str,
+    title: str,
+    labels: list[str],
+    relative: bool,
+    roles: set[str],
+    subhead: str | None,
 ) -> bool:
-    """Verify dates and durations as well as the relative/explicit year labels."""
+    """Validate each year/period cell, including dates printed on a second row."""
     end = src.effective
     if end is None:
         return False
-    output_years = re.findall(r"(20\d\d)年", context)
-    if relative and any(int(y) != end.year for y in output_years):
+    kind = src.period[4:]
+    if "quarter_split" in roles and len(labels) != 4:
         return False
-    for year, month, day in re.findall(r"(20\d\d)年(\d{1,2})月(\d{1,2})日", context):
-        expected = end
-        if int(year) != end.year:
-            expected = (
-                date(end.year - 1, 12, 31)
-                if name == "资产负债"
-                else end.replace(year=end.year - 1)
-            )
-        if (int(year), int(month), int(day)) != (expected.year, expected.month, expected.day):
-            return False
+    if relative:
+        return (
+            kind != "Q3" or name == "资产负债" or "年初到报告期末" in title or "period" in roles
+        )
+    bare = all(re.fullmatch(r"20\d{2}年", v) for v in labels)
     if name == "资产负债":
-        if relative:
-            return not MONTHS.search(context)
-        dates = [(int(m), int(d)) for m, d in re.findall(r"(\d{1,2})月(\d{1,2})日", context)]
-        return dates[-len(labels) :] == [(end.month, end.day), (12, 31)] * (len(labels) // 2)
-    for start, finish_year, month in MONTHS.findall(context):
-        if finish_year and int(finish_year) != end.year:
-            return False
-        if (int(start), int(month)) != (1, end.month) and not (
-            len(labels) == 4 and src.period.endswith("Q3") and start == "7" and month == "9"
-        ):
-            return False
-    # Reject conflicting stand-alone month, semester and abbreviated quarter
-    # labels even when the two amount columns themselves are relative.
-    outside_ranges = MONTHS.sub("", context)
-    if any(int(m) != end.month for m in re.findall(r"(\d{1,2})月", outside_ranges)):
-        return False
-    if re.search(r"上半年|前六个月", context) and end.month != 6:
-        return False
-    if re.search(r"下半年|第四季|第三季|第二季|年[二三四]季", context):
-        return False
-    for numeral in re.findall(r"(\d+|[一二三四五六七八九十]+)个月", context):
-        if numeral not in {str(end.month), {3: "三", 6: "六", 9: "九", 12: "十二"}[end.month]}:
-            return False
-    periods = re.findall(
-        r"20\d\d年(第一季度|第二季度|第三季度|第四季度|前三季度|半年度|度)", context
-    )
-    expected = {"Q1": "第一季度", "Q3": "前三季度", "H1": "半年度", "FY": "度"}
-    if any(value != expected[src.period[4:]] for value in periods):
-        return False
-    positive = {
-        "Q1": r"第一季度|1[-至—]3月|三个月|3个月",
-        "Q3": r"年初到报告期末|1[-至—]9月|前三季度|九个月",
-        "H1": r"半年度|1[-至—]6月|六个月|6个月",
-        "FY": r"年度|1[-至—]12月",
-    }
-    return (relative and not src.period.endswith("Q3")) or bool(
-        re.search(positive[src.period[4:]], context)
-    )
+        dates = [rf"0?{end.month}月0?{end.day}日", "12月31日"] * (len(labels) // 2)
+        if bare:
+            parts = (subhead or "").split("|")
+            prefix = parts[: -len(labels)]
+            if prefix and prefix != ["项目", "附注"]:
+                return False
+            fields = parts[-len(labels) :]
+        else:
+            fields = [v[5:] for v in labels]
+        return len(fields) == len(dates) and all(
+            re.fullmatch(pattern, field) for pattern, field in zip(dates, fields, strict=True)
+        )
+    if not bare:
+        return all(flow_label(kind, int(label[:4]), label) for label in labels)
+    if subhead:
+        parts = subhead.removeprefix("补充资料|").split("|")
+        if kind == "Q3" and name == "利润" and parts == ["7至9月", "1至9月"] * 2:
+            return len(labels) == 4
+        return parts == [f"1至{end.month}月"] * len(labels)
+    return "period" in roles or "quarter_split" in roles
 
 
 def columns(src: Source, group: list[Row], name: str) -> Columns | None:
@@ -176,17 +208,13 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
     year = src.period[:4]
     prev = str(int(year) - 1)
     units = set()
+    roles = set()
+    subhead = None
     for n, row in enumerate(group[1:10], 1):
         text = row.text
-        if TABLE_BOUNDARY.search(text):
-            return None
-        if "单位" in text and "编制单位" not in text:
-            matched = MEASURE.fullmatch(text)
-            if not matched:
-                return None
+        if matched := MEASURE.fullmatch(text):
             units.add(matched[1])
-        elif "币种" in text and not re.fullmatch("币种[:：]人民币", text):
-            return None
+            continue
         labels = [compact(c[2]) for c in row.cells]
         bound = [(k, m[1]) for k, v in enumerate(labels) if (m := YEAR_LABEL.fullmatch(v))]
         relative = (
@@ -195,8 +223,10 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
             else labels[-2:] in (["本期发生额", "上期发生额"], ["本期金额", "上期金额"])
         )
         if len(bound) < 2 and not relative:
-            if any(int(y) != int(year) for y in re.findall(r"(20\d\d)年", text)):
+            role = preamble(src, name, title, row)
+            if not role:
                 return None
+            roles.add(role)
             continue
         years = [y for _, y in bound]
         positions = [len(labels) - 2, len(labels) - 1] if relative else [i for i, _ in bound]
@@ -211,6 +241,7 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
         if end < len(group) and all(re.fullmatch(r"20\d\d年", labels[k]) for k in positions):
             following = group[end].text
             if MONTHS.search(following) or re.search(r"\d{1,2}月\d{1,2}日", following):
+                subhead = following
                 end += 1
         break
     else:
@@ -218,9 +249,9 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
     if len(units) != 1 or not all(r.valid for r in group[:end]):
         return None
     context = "/".join(r.text for r in group[:end])
-    if re.search("调整前|调整后|重述前|重述后", context):
-        return None
-    if not period_matches(src, name, context, [labels[k] for k in positions], relative):
+    if not period_matches(
+        src, name, title, [labels[k] for k in positions], relative, roles, subhead
+    ):
         return None
     comparison = (
         ("期初" if "期初余额" in context else "上年末") if name == "资产负债" else "上年同期"
@@ -283,7 +314,12 @@ def body(group: list[Row], col: Columns) -> list[Row]:
     for k, row in enumerate(group):
         if not row.valid or (k and row.page > group[k - 1].page + 1):
             return group[start:k]
-        if k >= start and (TABLE_BOUNDARY.search(row.text) or RESTART.search(row.text)):
+        if k >= start and (
+            TABLE_BOUNDARY.search(row.text)
+            or RESTART.search(row.text)
+            or NEW_SCOPE.search(row.text)
+            or CURRENCY_CONFLICT.search(row.text)
+        ):
             # Some continuations repeat just the same column headings. Require
             # matching text *and* physical locations near the top of a new page.
             repeated = (

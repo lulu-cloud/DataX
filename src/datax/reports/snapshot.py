@@ -62,7 +62,7 @@ def manifest(root: Path, *, audit: bool = False) -> dict:
     if digest(raw) != (root / "COMMIT").read_text():
         raise IntegrityError("incomplete or changed manifest")
     m = json.loads(raw)
-    supported = {PARSER, LEGACY} if audit else {PARSER}
+    supported = {PARSER, *LEGACY} if audit else {PARSER}
     if m["schema"] != "reports.local.v1" or m["parser"] not in supported:
         raise IntegrityError("unsupported local parse version")
     for item in m["documents"].values():
