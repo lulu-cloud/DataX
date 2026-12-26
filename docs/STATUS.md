@@ -1,10 +1,10 @@
 # DataX 当前进度 · 2026-12-26（UTC+08:00）
 
-**第四轮仅授权提前验证 Phase 6A 与必要的历史行情支持。[第四次独立复审](reviews/phase-06a.md)对 [e1913d8d31d70bd4be2c4e4cb8f5b6b64a25ce94](https://github.com/lulu-cloud/DataX/commit/e1913d8d31d70bd4be2c4e4cb8f5b6b64a25ce94) 给出 PASS，前 16 项逐例关闭。归档后补查发现 P2-06，复审已关闭。P2-07 原举反例关闭。P2-08 原举反例关闭，P2-09 修复待独立复审。结论限于本轮七家企业、28 份主报告及已验版式。负责人尚未验收，未进入下一阶段。** 第三轮[独立复审四](reviews/phase-03a.md)已关闭原 11 项问题。第四轮起点为 [2bed06a869e7cb5ddb7d8812f882af9d69c79d23](https://github.com/lulu-cloud/DataX/commit/2bed06a869e7cb5ddb7d8812f882af9d69c79d23)。
+**第四轮仅授权提前验证 Phase 6A 与必要的历史行情支持。[第四次独立复审](reviews/phase-06a.md)对 [e1913d8d31d70bd4be2c4e4cb8f5b6b64a25ce94](https://github.com/lulu-cloud/DataX/commit/e1913d8d31d70bd4be2c4e4cb8f5b6b64a25ce94) 给出 PASS，前 16 项逐例关闭。归档后补查发现 P2-06，复审已关闭。P2-07 原举反例关闭。[交付复审](reviews/phase-06a.md)对 [6eae9468e6847b43c233c3da68ccbd4c8b447f57](https://github.com/lulu-cloud/DataX/commit/6eae9468e6847b43c233c3da68ccbd4c8b447f57) 给出 PASS，P2-08 与 P2-09 原例已关闭，未结 P0、P1、P2 均为零。结论限于本轮七家企业、28 份主报告及已验版式。负责人尚未验收，未进入下一阶段。** 第三轮[独立复审四](reviews/phase-03a.md)已关闭原 11 项问题。第四轮起点为 [2bed06a869e7cb5ddb7d8812f882af9d69c79d23](https://github.com/lulu-cloud/DataX/commit/2bed06a869e7cb5ddb7d8812f882af9d69c79d23)。
 
 ## Phase 6A · 财报、行情和离线材料包
 
-**页脚和栏目。** `layout10` 区分合排页脚、单位行与脚注，检查重复列和上标引起的断句。按原生行重建后可单引候选为 9302 条，26 段实选原文、地址和质量不变。开发自测通过 Ruff、908 项测试和 4 份合成契约。详见 [P2-09](reviews/phase-06a.md)。
+**页脚和栏目。** `layout10` 区分合排页脚、单位行与脚注，检查重复列和上标引起的断句。按原生行重建后可单引候选为 9302 条，26 段实选原文、地址和质量不变。开发方从原件重跑，独立复核对照 60 件的解析清单和 28 个主件交换包，核对 532 个金额格、656 个财务结果及 497 个行情位置。本机独立验证与[同一实现的 CI](https://github.com/lulu-cloud/DataX/actions/runs/51905148416/job/160477423036)通过 Ruff、908 项测试和 4 份契约。部分完整说明也可能受限，授权后仍能定位。详见 [P2-09 复审](reviews/phase-06a.md)。
 
 **限定语检查。** `layout9` 另查中列、紧排窄行、页底合排行和未闭括号。按主件原行重建后可单独引用的候选为 9316 条。开发自测通过 Ruff、863 项测试和 4 份合成契约。已知限制与发现过程见 [P2-08](reviews/phase-06a.md)。
 
