@@ -761,7 +761,7 @@ def test_tightly_spaced_full_width_prose_split_into_cells(runs, terminated):
 
 
 @pytest.mark.parametrize("col", [0, 2])
-@pytest.mark.parametrize("delta", [5, 8, 10])
+@pytest.mark.parametrize("delta", [5, 8, 10, 12, 14])
 @pytest.mark.parametrize("side", ["label", "heading", "number"])
 def test_tightly_interleaved_text_in_any_cell_needs_the_missing_prefix(col, delta, side):
     prefix = line(*([None] * col), "本期出租的设备通过租", "150", "120")
@@ -873,6 +873,122 @@ def test_numbered_long_clause_is_not_a_boundary_when_sentence_wraps():
 def test_complete_text_after_short_table_label_or_numbered_title(label):
     head = [[55, 82, label], [89, 250, "以实际履约进度确认的收入金额"]]
     p = page(head, [[55, 498, "本公司主要从事材料生产和销售。"]])
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "示例公司股份有限公司2023年度报告（A 股）",
+        "示例公司2023年半年度报告摘要",
+        "2023年第三季度报告全文",
+        "示例公司股份有限公司",
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_report_title_and_printed_folio_skip_the_margin(title, reverse):
+    footer = line("2", title) if reverse else line(title, "2")
+    a = page(line("本期合同金额较上年同期减少了"), footer)
+    a["rows"][-1] = (790, footer)
+    b = page(line("五十万元，数据未经审计。"), n=2)
+    _, ps = structure(source(), [], [a, b])
+    assert a["segments"][-1]["kind"] == "margin"
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "本报告中的数据均不含利息。",
+        "统计剔除信用报告类投诉。",
+        "以上为本公司股份有限公司业务数据。",
+        "见示例公司2023年度报告第十节。",
+    ],
+)
+def test_report_mention_in_numbered_footnote_is_not_a_title(body):
+    p = page(line("这是正文内容。"), line("12", body))
+    p["rows"][-1] = (785, p["rows"][-1][1])
+    _, ps = structure(source(), [], [p])
+    assert p["segments"][-1]["kind"] == "footnote"
+    assert ps[-1]["text"] == "12 " + body
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("amount", ["0", "15", "100.25"])
+@pytest.mark.parametrize("marker", ["（个）", "(万元)"])
+def test_body_with_amount_and_unit_at_bottom_is_not_a_page_number(amount, marker):
+    label = "报告期内新增项目" + marker
+    p = page(line("（4）统计口径见附表。"), [[60, 208, label], [480, 538, amount]])
+    p["rows"] = [(750 + 14 * i, row) for i, (_, row) in enumerate(p["rows"])]
+    _, ps = structure(source(), [], [p])
+    assert p["segments"][-1]["kind"] == "row"
+    assert ps[-1]["quality"] == "insufficient"
+    assert ps[-1]["text"] == label + " " + amount
+
+
+@pytest.mark.parametrize(
+    "label", ["报告期新增项目", "其他公司股份有限公司", "年度报告制作费用"]
+)
+def test_two_cell_row_mentioning_a_report_or_another_company_is_not_a_footer(label):
+    p = page(line("说明结束。"), line(label, "12"))
+    p["rows"][-1] = (789, p["rows"][-1][1])
+    structure(source(), [], [p])
+    assert p["segments"][-1]["kind"] == "row"
+
+
+def test_an_indented_paragraph_can_follow_a_short_line_with_a_period():
+    p = page(
+        [[80, 540, "本公司成立以来每年持续进行设备折"]],
+        [[60, 80, "旧。"]],
+        [[80, 540, "本期按照合同规定结算款项。"]],
+    )
+    p["rows"] = [(80 + 14 * i, row) for i, (_, row) in enumerate(p["rows"])]
+    _, ps = structure(source(), [], [p])
+    assert len(ps) == 2 and ps[-1]["quality"] == "valid"
+
+
+def test_repeated_grid_preserves_two_independent_columns_despite_narrow_gap():
+    p = page(
+        [[54, 303, "左栏列举范围包括"], [313, 510, "右侧由另一单位负责。"]],
+        [[54, 303, "本次检查的范围包括但不局限于下列"], [313, 510, "相关事宜尚待批准。"]],
+        [[54, 215, "事项及其后续进展。"]],
+    )
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("gap", [16, 23, 30])
+def test_inline_raised_marker_explains_a_gap_inside_prose(gap):
+    p = page(
+        [[260, 280, "（注2）"]],
+        [[55, 259, "报告期内产品零售数量同比减少15%"], [281, 524, "。全行业呈现较"]],
+        [[55, 431, "为显著的结构性变化。"]],
+    )
+    p["rows"] = [(y, c) for y, (_, c) in zip([80, 86, 86 + gap], p["rows"], strict=True)]
+    p["superscript_rows"] = [1]
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+    assert ps[-1]["text"] == "为显著的结构性变化。"
+
+
+@pytest.mark.parametrize("amount", ["3.5%；", "150万元。", "20％", "1,200元"])
+def test_value_then_another_label_cannot_be_detached_from_preceding_label(amount):
+    p = page(line("第一项业务口径："), line(amount), line("第二项业务口径："), line("15%"))
+    _, ps = structure(source(), [], [p])
+    assert not any(i["quality"] == "valid" for i in ps)
+    assert p["segments"][0]["incomplete"]
+
+
+def test_percentage_and_the_first_character_of_a_second_label_share_a_row():
+    p = page(line("第一项存款利率："), line("0.3%；第"), line("二项存款利率："), line("0.8%；"))
+    _, ps = structure(source(), [], [p])
+    assert p["segments"][0]["incomplete"] and p["segments"][1]["continuation"]
+    assert not any(i["quality"] == "valid" for i in ps)
+
+
+def test_comparative_year_after_colon_is_still_a_complete_statement():
+    p = page(line("发展计划如下："), line("2023年新增两条产线。"))
     _, ps = structure(source(), [], [p])
     assert ps[-1]["quality"] == "valid"
 

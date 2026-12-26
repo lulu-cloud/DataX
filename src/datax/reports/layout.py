@@ -16,8 +16,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in range(2, 9))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout9"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in range(2, 10))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout10"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -281,6 +281,56 @@ def explanations(page: dict) -> list:
     return result
 
 
+def _same_grid(rows: list, index: int) -> bool:
+    """Aligned columns repeated on the prior row outweigh a narrow gutter."""
+    if index < 2:
+        return False
+    baseline, row = rows[index - 1]
+    y, previous = rows[index - 2]
+    return (
+        baseline - y <= 20
+        and len(previous) == len(row)
+        and all(abs(a[0] - b[0]) <= 5 for a, b in zip(row, previous, strict=True))
+    )
+
+
+def _raised_gap(page: dict, index: int) -> bool:
+    """An elevated note number may leave a gap in the preceding baseline."""
+    rows = page["rows"]
+    if index < 2 or index - 1 not in page.get("superscript_rows", []):
+        return False
+    y, cells = rows[index]
+    baseline, runs = rows[index - 1]
+    raised, marks = rows[index - 2]
+    return (
+        baseline - raised <= 10
+        and y - baseline < 32
+        and len(marks) == 1
+        and abs(runs[0][0] - cells[0][0]) <= 5
+        and any(
+            abs(a[1] - marks[0][0]) <= 5 and abs(b[0] - marks[0][1]) <= 5
+            for a, b in pairwise(runs)
+        )
+        and not STOP.search(compact(runs[-1][2]))
+    )
+
+
+def _value_below_label(rows: list, part: dict) -> bool:
+    """A colon-ending label can give the next line's rate its meaning."""
+    index = part["last"]
+    if index == len(rows) or not part["text"].endswith(("：", ":")):
+        return False
+    y, cells = rows[index - 1]
+    baseline, following = rows[index]
+    return baseline - y < 32 and any(
+        abs(x - cells[0][0]) <= 5
+        and re.match(
+            r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[%％]|[万亿]?元)(?:[。；;]|$)", compact(t)
+        )
+        for x, _, t in following
+    )
+
+
 def _adjacent_tail(rows: list, index: int, width: float) -> bool:
     """A wrapping description can precede numeric or text columns.
 
@@ -295,7 +345,7 @@ def _adjacent_tail(rows: list, index: int, width: float) -> bool:
         return False
     if len(preceding) > 1:
         # The last cell and tightly spaced runs are checked by _column_tail.
-        if _wrapped_prose(preceding, cells[0][0], width):
+        if not _same_grid(rows, index) and _wrapped_prose(preceding, cells[0][0], width):
             return False
         candidates = preceding[:-1]
     else:
@@ -323,7 +373,16 @@ def _staggered_tail(rows: list, index: int) -> bool:
     left = cells[0][0]
     for i in range(index - 1, -1, -1):
         baseline, candidates = rows[i]
-        if y - baseline >= 32 or rows[i + 1][0] - baseline > 10:
+        gap = rows[i + 1][0] - baseline
+        if y - baseline >= 32 or gap > 15:
+            break
+        # For looser rows, require a genuine gap between the columns.
+        # Ordinary notes aligned at the left often overlap the next row.
+        if (
+            gap > 10
+            and i == index - 1
+            and any(x < cells[0][1] + 5 and end > left - 5 for x, end, _ in candidates)
+        ):
             break
         for x, end, text in candidates:
             if abs(x - left) <= 5:
@@ -349,14 +408,33 @@ def _parenthetical_tail(history: deque, text: str) -> bool:
     return _unclosed(previous)
 
 
-def _page_number(key: str, cells: list) -> bool:
-    number = r"[-—]?\d+(?:/\d+)?[-—]?"
-    if re.fullmatch(number, key):
+def _page_number(src: Source, key: str, cells: list) -> bool:
+    if re.fullmatch(r"[-—]?\d+(?:/\d+)?[-—]?", key):
         return True
+    if len(cells) != 2:
+        return False
+    # A footnote mentioning a report, a count of zero and a counterparty
+    # followed by an amount are all possible near the bottom of a page.
+    for pos in (0, 1):
+        if not re.fullmatch(r"[-—]?[1-9]\d*(?:/[1-9]\d*)?[-—]?", compact(cells[pos][2])):
+            continue
+        title = compact(cells[1 - pos][2])
+        if title == compact(src.legal_name) or re.fullmatch(
+            r"[\w·（）()]{0,90}(?:半?年度|第?[一二三四]季度)报告"
+            r"(?:摘要|全文)?(?:[（(]\w{1,8}[)）])?",
+            title,
+        ):
+            return True
+    return False
+
+
+def _unit_row(cells: list) -> bool:
+    """A table can end below a numbered item in the page's footnote zone."""
     return (
         len(cells) == 2
-        and ("报告" in key or "股份有限公司" in key)
-        and any(re.fullmatch(number, compact(cell[2])) for cell in cells)
+        and bool(re.match("[一-龥]", compact(cells[0][2])))
+        and bool(re.search(r"[（(](?:个|项|件|股|元|万元|亿元|%)[)）]$", compact(cells[0][2])))
+        and bool(re.fullmatch(r"-?\d+(?:,\d{3})*(?:\.\d+)?", compact(cells[1][2])))
     )
 
 
@@ -448,10 +526,10 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 or y < 78
                 and ("报告" in key or "股份有限公司" in key)
                 or y > p["size"][1] - 85
-                and _page_number(key, cells)
+                and _page_number(src, key, cells)
             ):
                 kind = "margin"
-            elif in_notes:
+            elif in_notes and not _unit_row(cells):
                 kind = "footnote"
             elif not (level and NUMBERED_YEAR.match(key)) and (
                 i in p.get("superscript_rows", []) or re.search(r"[。！？]\d{1,2}$", key)
@@ -489,6 +567,7 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 or _column_tail(history, cells[0][0], p["size"][0])
                 or _adjacent_tail(p["rows"], part["first"] - 1, p["size"][0])
                 or _staggered_tail(p["rows"], part["first"] - 1)
+                or _raised_gap(p, part["first"] - 1)
                 or _parenthetical_tail(history, part["text"])
             ):
                 part["continuation"] = True
@@ -498,6 +577,7 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 history.append(p["rows"][part["last"] - 1][1])
             unfinished = kind == "text" and (
                 _unclosed(part["text"])
+                or _value_below_label(p["rows"], part)
                 or not STOP.search(part["text"])
                 and (len(part["text"]) >= 12 or re.search(r"\d$", part["text"]))
             )
