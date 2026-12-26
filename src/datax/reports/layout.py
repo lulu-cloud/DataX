@@ -16,8 +16,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5, 6, 7))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout8"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in range(2, 9))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout9"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -281,11 +281,90 @@ def explanations(page: dict) -> list:
     return result
 
 
+def _adjacent_tail(rows: list, index: int, width: float) -> bool:
+    """A wrapping description can precede numeric or text columns.
+
+    Limit this check to close, aligned lines. A short caption or a summary
+    row separated from the prose is not sufficient evidence of a wrap.
+    """
+    if not index:
+        return False
+    y, cells = rows[index]
+    baseline, preceding = rows[index - 1]
+    if y - baseline > 20:
+        return False
+    if len(preceding) > 1:
+        # The last cell and tightly spaced runs are checked by _column_tail.
+        if _wrapped_prose(preceding, cells[0][0], width):
+            return False
+        candidates = preceding[:-1]
+    else:
+        candidates = preceding
+    for x, _, raw in candidates:
+        if abs(x - cells[0][0]) > 5:
+            continue
+        value = compact(raw)
+        if len(preceding) == 1:
+            # Long numbered clauses can look like headings.
+            if not TITLE.match(value) or not re.search("[：:，]", value):
+                return False
+        return len(value) >= 8 and bool(re.search("[一-龥]", value)) and not STOP.search(value)
+    return False
+
+
+def _staggered_tail(rows: list, index: int) -> bool:
+    """Look for another line of the same cell in densely staggered columns.
+
+    Even a numbered heading may belong to a neighboring column. Use the
+    physical lines here, before the grouping and heading decisions. A normal
+    paragraph break or a new cell at this position ends the search.
+    """
+    y, cells = rows[index]
+    left = cells[0][0]
+    for i in range(index - 1, -1, -1):
+        baseline, candidates = rows[i]
+        if y - baseline >= 32 or rows[i + 1][0] - baseline > 10:
+            break
+        for x, end, text in candidates:
+            if abs(x - left) <= 5:
+                return (
+                    i < index - 1
+                    and bool(re.search("[一-龥]", text))
+                    and not STOP.search(compact(text))
+                )
+            if x < left < end:
+                return False
+    return False
+
+
+def _unclosed(text: str) -> bool:
+    return text.count("(") + text.count("（") > text.count(")") + text.count("）")
+
+
+def _parenthetical_tail(history: deque, text: str) -> bool:
+    """A comparison year can end in a colon inside an open parenthesis."""
+    if not history or not re.match(r"^[^()（）]*[)）]", text):
+        return False
+    previous = "".join(c[2] for c in history[-1])
+    return _unclosed(previous)
+
+
+def _page_number(key: str, cells: list) -> bool:
+    number = r"[-—]?\d+(?:/\d+)?[-—]?"
+    if re.fullmatch(number, key):
+        return True
+    return (
+        len(cells) == 2
+        and ("报告" in key or "股份有限公司" in key)
+        and any(re.fullmatch(number, compact(cell[2])) for cell in cells)
+    )
+
+
 def _wrapped_prose(cells: list, left: float, width: float) -> bool:
     """Extra spacing around a date or amount can split a line into several runs."""
     return (
         abs(cells[0][0] - left) <= 30
-        and cells[-1][1] - cells[0][0] >= width * 0.6
+        and (cells[-1][1] - cells[0][0] >= width * 0.6 or len(compact(cells[0][2])) >= 8)
         and all(b[0] - a[1] <= 12 for a, b in pairwise(cells))
         and sum(len(re.findall("[一-龥]", cell[2])) for cell in cells) >= 12
     )
@@ -369,7 +448,7 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 or y < 78
                 and ("报告" in key or "股份有限公司" in key)
                 or y > p["size"][1] - 85
-                and re.fullmatch(r"[-—]?\d+(?:/\d+)?[-—]?", key)
+                and _page_number(key, cells)
             ):
                 kind = "margin"
             elif in_notes:
@@ -406,16 +485,20 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 history.clear()
             previous = n, p["rows"][part["last"] - 1][0]
             if kind == "text" and (
-                unfinished or _column_tail(history, cells[0][0], p["size"][0])
+                unfinished
+                or _column_tail(history, cells[0][0], p["size"][0])
+                or _adjacent_tail(p["rows"], part["first"] - 1, p["size"][0])
+                or _staggered_tail(p["rows"], part["first"] - 1)
+                or _parenthetical_tail(history, part["text"])
             ):
                 part["continuation"] = True
             if kind == "heading":
                 history.clear()
             else:
                 history.append(p["rows"][part["last"] - 1][1])
-            unfinished = (
-                kind == "text"
-                and not STOP.search(part["text"])
+            unfinished = kind == "text" and (
+                _unclosed(part["text"])
+                or not STOP.search(part["text"])
                 and (len(part["text"]) >= 12 or re.search(r"\d$", part["text"]))
             )
             if kind == "note_marker":

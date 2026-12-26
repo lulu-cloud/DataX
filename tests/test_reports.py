@@ -341,6 +341,7 @@ def test_wrapped_table_comment_stays_searchable_but_needs_context(index, tmp_pat
         "pymupdf-1.28.2.layout5",
         "pymupdf-1.28.2.layout6",
         "pymupdf-1.28.2.layout7",
+        "pymupdf-1.28.2.layout8",
     ],
 )
 def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_version):

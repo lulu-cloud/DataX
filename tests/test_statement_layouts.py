@@ -760,6 +760,123 @@ def test_tightly_spaced_full_width_prose_split_into_cells(runs, terminated):
     assert ps[-1]["quality"] == ("valid" if terminated else "insufficient")
 
 
+@pytest.mark.parametrize("col", [0, 2])
+@pytest.mark.parametrize("delta", [5, 8, 10])
+@pytest.mark.parametrize("side", ["label", "heading", "number"])
+def test_tightly_interleaved_text_in_any_cell_needs_the_missing_prefix(col, delta, side):
+    prefix = line(*([None] * col), "本期出租的设备通过租", "150", "120")
+    intervening = line(
+        *([None] * (4 if col == 0 else 0)),
+        {"label": "其他", "heading": "3、日常业务", "number": "5"}[side],
+    )
+    tail = line(*([None] * col), "赁渠道取得。")
+    tail[0][0] += 3
+    p = page(prefix, intervening, tail)
+    p["rows"] = [(80 + delta * i, cells) for i, (_, cells) in enumerate(p["rows"])]
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+    assert p["segments"][-1]["continuation"]
+    assert ps[-1]["text"] == "赁渠道取得。"
+    if side == "heading":
+        assert p["segments"][-2]["kind"] == "heading"
+
+
+@pytest.mark.parametrize("heading_first", [False, True])
+def test_offset_heading_inside_wrapped_column_does_not_erase_the_start(heading_first):
+    head = "2、归还本期到期的债" if heading_first else "在建项目未"
+    middle = "金额" if heading_first else "2、归还借款"
+    tail = "券本息及相关费用。" if heading_first else "投入使用所致。"
+    p = page(line(None, None, head), line(middle), line(None, None, tail))
+    p["rows"] = [(80 + 7 * i, c) for i, (_, c) in enumerate(p["rows"])]
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("gap", [7, 22])
+def test_interleaved_statement_total_ending_or_separated_from_fresh_text(gap):
+    head = "本项已经结清。" if gap == 7 else "本期合计"
+    p = page(line(head, "125", "100"), line(None, None, "万元"), line("营业成本的明细如下。"))
+    p["rows"] = [(y, c) for y, (_, c) in zip([80, 86, 86 + gap], p["rows"], strict=True)]
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize(
+    "start,amount",
+    [
+        ("若指定利率改变，本期利润将减少", "增加约一百万元。"),
+        ("如果其他条件保持不变，本公司按约定的", "费率计提。"),
+        ("下属公司按报价支付的价款折合", "五百万元）。"),
+    ],
+)
+@pytest.mark.parametrize("width", [215, 310, 348])
+def test_split_prose_preserves_hypothetical_and_unclosed_bracket(start, amount, width):
+    second = "外币（人民币：" if "）" in amount else ("10%或" if "增加" in amount else "10%")
+    row = [[150, 150 + width - 65, start], [150 + width - 59, 150 + width, second]]
+    p = page(row, [[150, 300, amount]])
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("prefix", ["上期余额", "上年同日余额"])
+@pytest.mark.parametrize("turn", [False, True])
+def test_comparison_amount_after_colon_must_retain_opening_parenthesis(prefix, turn):
+    first = line(f"本期余额为120万元（{prefix}：")
+    second = line("人民币100万元）。本期金额另列。")
+    first_page = page(first)
+    pages = [first_page, page(second, n=2)] if turn else [page(first, second)]
+    _, ps = structure(source(), [], pages)
+    assert ps[-1]["quality"] == "insufficient"
+    assert ps[0]["quality"] == "insufficient" and pages[0]["segments"][0]["incomplete"]
+    assert ps[-1]["text"].startswith("人民币100万元）")
+
+
+@pytest.mark.parametrize("title", ["示例公司股份有限公司", "示例年度报告（合并）"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_footer_with_code_and_title_cannot_end_an_open_sentence(title, reverse):
+    footer = line("12", title) if reverse else line(title, "12")
+    a = page(line("本期产品出口金额较上年同期增加了"), footer)
+    a["rows"][-1] = (790, footer)
+    b = page(line("25%；主要原材料成本同步上涨。"), n=2)
+    _, ps = structure(source(), [], [a, b])
+    assert ps[-1]["quality"] == "insufficient"
+    assert a["segments"][-1]["kind"] == "margin"
+    assert len(_context({"pages": [a, b], "passages": ps}, ps[-1]["ref"], 2)) == 2
+
+
+def test_complete_amount_with_balanced_brackets_keeps_its_own_scope():
+    p = page(line("以下结果按元展示："), line("本期为120（上期为100）。"))
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("spacing", [11, 16, 20, 25])
+def test_description_before_other_columns_and_separate_summary_below(position, spacing):
+    begin = line(*([None] * position), "报告期内公司主要为其他企业提", "120", "240")
+    tail = "供技术咨询服务。" if spacing <= 20 else "行业情况说明如下。"
+    end = line(*([None] * position), tail)
+    p = page(begin, end)
+    p["rows"][1] = (80 + spacing, end)
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == ("insufficient" if spacing <= 20 else "valid")
+
+
+def test_numbered_long_clause_is_not_a_boundary_when_sentence_wraps():
+    p = page(line("3、风险应对措施：报告期内加强成本控"), line("制并限制敞口。"))
+    _, ps = structure(source(), [], [p])
+    assert p["segments"][0]["kind"] == "heading"
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("label", ["销售净额", "1."])
+def test_complete_text_after_short_table_label_or_numbered_title(label):
+    head = [[55, 82, label], [89, 250, "以实际履约进度确认的收入金额"]]
+    p = page(head, [[55, 498, "本公司主要从事材料生产和销售。"]])
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
 @pytest.mark.parametrize("conflict", ["以美元列示", "第一季度", "截至6月30日", "1-3月"])
 def test_contradictions_after_header_stop_inheritance(conflict):
     m, _ = metrics(
