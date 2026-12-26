@@ -585,6 +585,83 @@ def test_candidate_overlapping_explanation_is_context_only():
     assert any(s["text"] == "其他业务的收入略有减少。" for s in p["segments"])
 
 
+@pytest.mark.parametrize("period", ["2023FY", "2023H1", "2023Q3"])
+@pytest.mark.parametrize("intervening", [1, 3])
+@pytest.mark.parametrize("prefix", ["主要系预收", "报告期新增订单，提前收取客户"])
+@pytest.mark.parametrize("column", [0, 4])
+def test_interleaved_column_tail_is_context_only(period, intervening, prefix, column):
+    head = line(*([None] * column), prefix)
+    numbers = line(None, None, "120", "100")
+    end = line(*([None] * column), "款项增加所致。")
+    end[0][0] += 7
+    p = page(head, *([numbers] * intervening), end, line("下一段披露了完整的独立信息。"))
+    _, ps = structure(source(period), [], [p])
+    assert ps[-2]["quality"] == "insufficient"
+    assert ps[-1]["quality"] == "valid"
+    assert p["segments"][-2]["continuation"]
+    assert p["segments"][-2]["first"] == intervening + 2
+    assert ps[-2]["text"] == "款项增加所致。"
+    assert _context({"pages": [p], "passages": ps}, ps[-2]["ref"], 4)[0]["text"] == prefix
+
+
+@pytest.mark.parametrize("new_page", [False, True])
+@pytest.mark.parametrize("extra", [0, 2])
+def test_unfinished_last_cell_does_not_end_at_page_footer_or_numeric_rows(new_page, extra):
+    rows = [line("收入", "25", None, None, "主要系产品交付")]
+    rows.extend([line("其他", "18", "12")] * extra)
+    tail = line(None, None, None, None, "进度与预期不同所致。")
+    if new_page:
+        a = page(*rows, line("1 / 3"))
+        a["rows"][-1] = (805, a["rows"][-1][1])
+        b = page(line("示例报告"), tail, n=2)
+        b["rows"][0] = (35, b["rows"][0][1])
+        pages = [a, b]
+    else:
+        pages = [page(*rows, tail)]
+    _, ps = structure(source("2023H1"), [], pages)
+    assert ps[-1]["quality"] == "insufficient"
+    assert ps[-1]["page"] == 1 + int(new_page)
+    assert ps[-1]["text"] == tail[0][2]
+
+
+def test_left_label_tail_does_not_validate_after_merging_with_body():
+    p = page(
+        line("其他业务（原料"),
+        line(None, None, "10", "20"),
+        line("回收收入）"),
+        line("报告期内，研发活动按计划进行。"),
+    )
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["text"].startswith("回收收入）")
+    assert ps[-1]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("boundary", ["punctuation", "heading", "different column", "gap"])
+def test_complete_prose_not_blocked_by_unrelated_table(boundary):
+    prefix = "原因已列明。" if boundary == "punctuation" else "主要系成本"
+    rows = [line(None, None, None, None, prefix), line("材料", "60", "50")]
+    if boundary == "heading":
+        rows.append(line("管理层讨论与分析"))
+    body = "报告期内，产品研发按计划进行。"
+    rows.append(
+        line(body) if boundary == "different column" else line(None, None, None, None, body)
+    )
+    p = page(*rows)
+    if boundary == "gap":
+        p["rows"][-1] = (230, p["rows"][-1][1])
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
+@pytest.mark.parametrize(
+    "entry", [("1.", "结算说明"), ("(a)", "营业收入"), ("√适用", "□不适用")]
+)
+def test_split_list_heading_is_not_an_open_explanation(entry):
+    p = page(line(*entry), line(None, "本期业务按合同约定定期结算。"))
+    _, ps = structure(source(), [], [p])
+    assert ps[-1]["quality"] == "valid"
+
+
 @pytest.mark.parametrize("conflict", ["以美元列示", "第一季度", "截至6月30日", "1-3月"])
 def test_contradictions_after_header_stop_inheritance(conflict):
     m, _ = metrics(

@@ -14,8 +14,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout6"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4, 5, 6))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout7"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -279,6 +279,38 @@ def explanations(page: dict) -> list:
     return result
 
 
+def _column_tail(history: list, left: float, width: float) -> bool:
+    """A tall cell can wrap around baselines occupied by other columns.
+
+    Look back through the intervening table rows, at most once per row.
+    Neither a short prefix nor a page footer closes a sentence. Never join
+    physical cells here: an ambiguous tail stays available as context.
+    """
+    if not history or len(history[-1]) == 1:
+        return False
+    for cells in reversed(history):
+        x, end, raw = cells[-1]
+        text = compact(raw)
+        if len(cells) == 1:
+            return abs(x - left) <= 30 and not STOP.search(text)
+        # A short numbered subheading can look like a two-column table.
+        # A bullet running to the right margin is still a possible wrap.
+        if len(cells) == 2 and x < width * 0.3 and end < width * 0.8:
+            label = compact(cells[0][2])
+            if re.fullmatch(r"[\WA-Za-z0-9一二三四五六七八九十]{1,8}", label):
+                continue
+            if label.endswith("适用") and text.endswith("不适用"):
+                return False
+        # A rate and the next column may touch in the text layer. The
+        # trailing cell then starts left of the column it continues.
+        if (abs(x - left) <= 30 or x < left < end) and re.search("[一-龥]", text):
+            return not STOP.search(text)
+        # A new labelled row in this column supersedes an old table stub.
+        if any(abs(x - left) <= 30 and re.search("[一-龥]", t) for x, _, t in cells[:-1]):
+            return False
+    return False
+
+
 def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, list]:
     # Keep the untouched page-local rows for exact expansion. Join only adjacent
     # prose; an aligned row with several cells is never appended to a sentence.
@@ -288,6 +320,8 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
     outline, passages = [], []
     section = "卷首"
     unfinished = False
+    history = []
+    previous = None
     for p in pages:
         n = p["page"]
         parts = []
@@ -348,8 +382,18 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
             kind = part["kind"]
             if kind in ("margin", "footnote"):
                 continue
-            if kind == "text" and unfinished:
+            y, cells = p["rows"][part["first"] - 1]
+            if previous and (n > previous[0] + 1 or n == previous[0] and y - previous[1] >= 32):
+                history.clear()
+            previous = n, p["rows"][part["last"] - 1][0]
+            if kind == "text" and (
+                unfinished or _column_tail(history, cells[0][0], p["size"][0])
+            ):
                 part["continuation"] = True
+            if kind == "heading" or len(cells) == 1:
+                history.clear()
+            if kind != "heading":
+                history.append(p["rows"][part["last"] - 1][1])
             unfinished = (
                 kind == "text"
                 and not STOP.search(part["text"])

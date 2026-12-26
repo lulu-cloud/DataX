@@ -301,6 +301,37 @@ def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
     assert not (tmp_path / "out" / "COMMIT").exists()
 
 
+def test_wrapped_table_comment_stays_searchable_but_needs_context(index, tmp_path):
+    meta = json.loads(index.read_bytes())
+    path = Path(meta[0]["path"])
+    with pymupdf.open(path) as doc:
+        page = doc[0]
+        for x, y, text in [
+            (335, 585, "主要系提前收取客户"),
+            (60, 592, "其他应付款"),
+            (240, 592, "56.78"),
+            (335, 599, "定金增加了若干万元。"),
+        ]:
+            page.insert_text((x, y), text, fontname="china-s", fontsize=10)
+        doc.saveIncr()
+    meta[0]["pdf_sha256"] = digest(path.read_bytes())
+    index.write_bytes(encode(meta))
+    parsed = tmp_path / "parsed"
+    ingest(index, parsed, archive_authorized=True)
+    (hit,) = query(parsed, term="定金增加", **DOC)["matches"]
+    assert hit["quality"] == "insufficient"
+    nearby = query(parsed, context=hit["ref"], radius=2, **DOC)["context"]
+    assert nearby[0]["text"] == "主要系提前收取客户"
+    assert "56.78" in nearby[1]["text"] and "56.78" not in hit["text"]
+    origin = query(parsed, locate=hit["locator"], raw_authorized=True, **DOC)["origin"]
+    assert origin["segment"]["continuation"]
+    out = tmp_path / "out"
+    export(parsed, out, **DOC)
+    data = json.loads((out / (DOCUMENT + ".json")).read_bytes())
+    expected = {k: v for k, v in hit.items() if k != "count"}
+    assert expected in data["passages"]
+
+
 @pytest.mark.parametrize(
     "old_version",
     [
@@ -308,6 +339,7 @@ def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
         "pymupdf-1.28.2.layout3",
         "pymupdf-1.28.2.layout4",
         "pymupdf-1.28.2.layout5",
+        "pymupdf-1.28.2.layout6",
     ],
 )
 def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_version):
