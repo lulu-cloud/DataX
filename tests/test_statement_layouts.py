@@ -559,7 +559,7 @@ def test_superscript_and_heading_adjacent_to_year_are_not_quotable_amounts():
         line("3.11.12023年度研究进展"),
         line("本年完成了一次实际的产品交付。"),
     )
-    p["superscript_rows"] = [1]
+    p["superscript_rows"] = [1, 4]
     outline, passages = structure(source(), [], [p])
     assert p["segments"][0]["kind"] == "note_marker"
     assert passages[0]["quality"] == "insufficient"
@@ -567,6 +567,7 @@ def test_superscript_and_heading_adjacent_to_year_are_not_quotable_amounts():
     assert any(h["section"] == "3.11.1 2023年度研究进展" for h in outline)
     assert all("12023" not in part["text"] for part in passages if part["quality"] == "valid")
     assert passages[-1]["text"] == "本年完成了一次实际的产品交付。"
+    assert passages[-1]["quality"] == "valid"
 
 
 def test_candidate_overlapping_explanation_is_context_only():
@@ -648,3 +649,224 @@ def test_summary_can_use_staggered_headers(period, headers):
     )
     assert m["adjusted_profit"] == "111"
     assert len(d["cells"]["adjusted_profit"][0]["headers"]) >= 4
+
+
+@pytest.mark.parametrize(
+    "before,expected",
+    [
+        ("本期新增业务的营业收入1占总收", "insufficient"),
+        ("本期新增业务的营业收入1", "insufficient"),
+        ("本期新增业务的营业收入1。", "valid"),
+        ("本期新增业务的营业收入。1", "valid"),
+    ],
+)
+def test_footnote_mid_sentence_requires_context(before, expected):
+    p = page(line(before), line("后续部分仍需查明。"))
+    p["superscript_rows"] = [1]
+    _, fragments = structure(source(), [], [p])
+    assert fragments[0]["quality"] == "insufficient"
+    assert fragments[1]["quality"] == expected
+
+
+@pytest.mark.parametrize("marker", [2, 3, 4])
+def test_ambiguous_digit_in_summary_is_not_a_financial_fact(marker):
+    p = page(
+        line("单位：元"),
+        line("项目", "2023年度", "2022年度"),
+        line("归属于上市公司股东的净利润", "120", "110"),
+        line("归属于上市公司股东的扣除非经常性损益的净利润", "911", "80"),
+        line("合并利润表"),
+        line("单位：元"),
+        line("项目", "2023年度", "2022年度"),
+        line("归属于母公司股东的净利润", "120", "110"),
+    )
+    p["superscript_rows"] = [marker]
+    m, _ = metrics(p)
+    assert m["profit"] == "120" and "adjusted_profit" not in m
+
+
+@pytest.mark.parametrize("text", ["83.48%。", "0.0001%；", "(21.234)%；", "2,456.32。"])
+def test_numeric_only_fragment_is_not_prose(text):
+    _, fragments = structure(source(), [], [page(line(text))])
+    assert fragments[0]["quality"] == "insufficient"
+
+
+@pytest.mark.parametrize(
+    "name,label",
+    [
+        ("利润", "归属于母公司股东的净利润"),
+        ("利润", "净利润"),
+        ("利润", "本行股东的净利润"),
+        ("现金流量", "经营活动产生的现金流量净额"),
+        ("现金流量", "购建固定资产、无形资产和其他长期资产支付的现金"),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["同比增长率", "（万元）", "（美元）", "（%）", "(千元)"])
+def test_statement_label_is_never_just_a_prefix(name, label, suffix):
+    m, _ = metrics(
+        page(
+            line("合并" + name + "表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line(label + suffix, "120", "100"),
+        )
+    )
+    assert not m
+
+
+@pytest.mark.parametrize(
+    "name,label,end,key",
+    [
+        ("利润", "五、净利润（净亏损以“-”号填", "列）", "net_profit"),
+        ("利润", "1.归属于母公司股东的净利润", "（净亏损以“－”号填列）", "profit"),
+        ("现金流量", "经营活动产生的现金流", "量净额", "operating_cash_flow"),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", "（美元）", "同比增长率"])
+def test_wrapped_statement_label_must_match_in_full(name, label, end, key, suffix):
+    m, _ = metrics(
+        page(
+            line("合并" + name + "表"),
+            line("单位：元"),
+            line("项目", "2023年度", "2022年度"),
+            line(label),
+            line(None, "120", "100"),
+            line(end + suffix),
+        )
+    )
+    if suffix:
+        assert key not in m
+    else:
+        assert m[key] == "120"
+
+
+def test_unrecognized_unit_cell_next_to_financial_label():
+    m, _ = metrics(
+        page(
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "附注", "2023年度", "2022年度"),
+            line("净利润", "（万元）", "120", "100"),
+            line("归属于母公司股东的净利润", "5", "100", "50"),
+        )
+    )
+    assert "net_profit" not in m and m["profit"] == "100"
+
+
+@pytest.mark.parametrize(
+    "where,conflict",
+    [
+        ("pre", "2022年第一季度"),
+        ("pre", "2022年度"),
+        ("pre", "第一季度"),
+        ("pre", "单位：千元"),
+        ("pre", "以美元列示"),
+        ("pre", "币种：港币"),
+        ("pre", "单位：元（除特别注明外）"),
+        ("header", "单位：万元"),
+        ("header", "2022年第一季度"),
+        ("header", "2023年1-3月"),
+        ("between", "单位：万元"),
+        ("between", "以美元列示"),
+        ("between", "第一季度"),
+        ("between", "以当地币种列报"),
+        ("end", "（万元）"),
+        ("end", "（美元）"),
+        ("end", "（千元）"),
+        ("end", "（%）"),
+        ("end", "（元）（元）"),
+        ("end", "同比增长率"),
+        ("note", "（美元）"),
+        ("note", "（千元）"),
+        ("note", "（万元）"),
+        ("post", "（美元）"),
+        ("post", "（千元）"),
+        ("post", "（万元）"),
+    ],
+)
+def test_summary_scope_includes_every_label_and_declaration(where, conflict):
+    def extra(key):
+        return [line(conflict)] if where == key else []
+
+    label = "归属于上市公司股东的扣除非经常性损益的净利润"
+    m, _ = metrics(
+        page(
+            *extra("pre"),
+            line("单位：元"),
+            line("项目", "本报告期", "上期"),
+            *extra("header"),
+            line("归属于上市公司股东的净利润", "150", "100"),
+            *extra("between"),
+            line(
+                label + (conflict if where == "end" else ""),
+                "111",
+                "48",
+                *([conflict] if where == "note" else []),
+            ),
+            *extra("post"),
+            line("合并利润表"),
+            line("单位：元"),
+            line("项目", "本期发生额", "上期发生额"),
+            line("归属于母公司股东的净利润", "150", "100"),
+        )
+    )
+    assert m["profit"] == "150" and "adjusted_profit" not in m
+
+
+@pytest.mark.parametrize("unit_tail", ["（元）", "（万元）", "（美元）", "利润增长率"])
+def test_summary_unit_after_wrapped_numeric_label_is_part_of_scope(unit_tail):
+    p = page(
+        line("项目", "2023年", "2022年"),
+        line("营业收入（元）", "700", "450"),
+        line("归属于上市公司股东的净利"),
+        line(None, "150", "100"),
+        line("润（元）"),
+        line("归属于上市公司股东的扣除"),
+        line("非经常性损益的净利润", "111", "48"),
+        line(unit_tail),
+        line("经营活动产生的现金流量净额（元）", "80", "50"),
+        line("合并利润表"),
+        line("单位：元"),
+        line("项目", "本期发生额", "上期发生额"),
+        line("归属于母公司股东的净利润", "150", "100"),
+    )
+    m, d = metrics(p)
+    if unit_tail == "（元）":
+        assert m["adjusted_profit"] == "111"
+        assert "123.pdf#page=1&row=8" in d["cells"]["adjusted_profit"][0]["headers"]
+    else:
+        assert "adjusted_profit" not in m
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_standalone_note_without_amount_is_not_part_of_label(inline):
+    p = page(
+        line("单位：元"),
+        line("项目", "2023年", "2022年"),
+        line("归属于上市公司股东的净利润", "150", "100"),
+        line("归属于上市公司股东的扣除"),
+        line("（2）", "111", "48") if inline else line("（2）"),
+        line("非经常性损益的净利润", "111", "48"),
+        line("合并利润表"),
+        line("单位：元"),
+        line("项目", "本期发生额", "上期发生额"),
+        line("归属于母公司股东的净利润", "150", "100"),
+    )
+    p["superscript_rows"] = [5]
+    m, d = metrics(p)
+    if inline:
+        assert "adjusted_profit" not in m
+    else:
+        assert m["adjusted_profit"] == "111"
+        assert d["cells"]["adjusted_profit"][0]["label_rows"] == [
+            "123.pdf#page=1&row=4",
+            "123.pdf#page=1&row=6",
+        ]
+
+
+@pytest.mark.parametrize("head", ["0.79个百分点；该业务量1与营业收入", "3.10.6主要合营企业1"])
+def test_ordinal_lookalikes_do_not_clear_footnote_continuation(head):
+    p = page(line(head), line("的比重较上年末上升。"))
+    p["superscript_rows"] = [1]
+    _, fragments = structure(source(), [], [p])
+    assert all(f["quality"] == "insufficient" for f in fragments)

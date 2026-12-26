@@ -28,6 +28,11 @@ LABELS = {
     "inventory": "存货",
     "contract_liabilities": "合同负债",
 }
+LOSS_NOTE = r'(?:[（(]净亏损以[“"]?[—－−-][”"]?号填列[）)])?'
+NOTE_NUMBER = re.compile(
+    r"(?:[一二三四五六七八九十]+、(?:\d+|（[一二三四五六七八九十]+）)|"
+    r"\d+\([a-z]\)|[（(]附注[一二三四五六七八九十]+、\d+[）)])"
+)
 PATTERNS = {
     "资产负债": {
         "receivables": "应收账款$",
@@ -39,8 +44,8 @@ PATTERNS = {
         "cost": "营业成本$",
         "rd": "研发费用$",
         "net_interest_income": "(?:利息净收入|净利息收入)$",
-        "net_profit": r"净利润(?:$|[（(])",
-        "profit": "(?:归属于母公司(?:股东|所有者)的净利润|本行股东的净利润)",
+        "net_profit": "净利润" + LOSS_NOTE,
+        "profit": "(?:归属于母公司(?:股东|所有者)的净利润|本行股东的净利润)" + LOSS_NOTE,
     },
     "现金流量": {
         "operating_cash_flow": "经营活动产生的现金流量净额",
@@ -275,6 +280,14 @@ def columns(src: Source, group: list[Row], name: str) -> Columns | None:
 def pair(src: Source, col: Columns, row: Row, metric: str, start: Row) -> list | None:
     if not row.valid:
         return None
+    # An unrecognized suffix can occupy the note column (e.g. a different
+    # monetary unit). Do not discard a textual cell just because it is left of
+    # the selected amount columns.
+    if any(
+        number(raw) is None and not NOTE_NUMBER.fullmatch(compact(raw))
+        for _, _, raw in row.cells[1:]
+    ):
+        return None
     cells = []
     for idx in col.indexes:
         center = col.centers[idx]
@@ -352,17 +365,30 @@ def identify(group: list[Row], index: int, name: str) -> str | None:
     ):
         return "profit"
     label = re.sub(r"^(?:[一二三四五六七八九十]+、|1[.．]|其中[:：]|减[:：])", "", first)
-    if (name == "现金流量" or label.startswith("归属于母公司")) and len(row.cells) == 1:
-        # A label can span two baselines on opposite sides of the numeric row.
-        for nxt in group[index + 1 : index + 3]:
+    if len(row.cells) == 1 and index + 1 < len(group):
+        # The numeric row can split a two-line label. Read the *whole* label
+        # before accepting a name, including any documented loss convention.
+        middle = group[index + 1]
+        middle_name = compact(middle.cells[0][2])
+        if middle.page != row.page:
+            return None
+        if number(middle_name) is not None:
+            if index + 2 >= len(group):
+                return None
+            end = group[index + 2]
             if (
-                nxt.page == row.page
-                and number(nxt.cells[0][2]) is None
-                and abs(nxt.cells[0][0] - row.cells[0][0]) < 50
+                end.page != row.page
+                or len(end.cells) != 1
+                or abs(end.cells[0][0] - row.cells[0][0]) >= 50
             ):
-                label += compact(nxt.cells[0][2])
+                return None
+            label += compact(end.cells[0][2])
+        elif not NOTE_NUMBER.fullmatch(middle_name):
+            if len(middle.cells) == 1 or abs(middle.cells[0][0] - row.cells[0][0]) >= 50:
+                return None
+            label += middle_name
     for key, pat in PATTERNS[name].items():
-        if re.match(pat, label):
+        if re.fullmatch(pat, label):
             return key
     return None
 

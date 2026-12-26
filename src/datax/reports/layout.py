@@ -14,8 +14,8 @@ from datax._objects import IntegrityError
 
 from .source import Source, compact
 
-LEGACY = frozenset(("pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3"))
-PARSER = f"pymupdf-{pdf.VersionBind}.layout4"
+LEGACY = frozenset(f"pymupdf-1.28.2.layout{i}" for i in (2, 3, 4))
+PARSER = f"pymupdf-{pdf.VersionBind}.layout5"
 DPI = 144
 SPARSE = 50
 TITLE = re.compile(
@@ -24,6 +24,7 @@ TITLE = re.compile(
 )
 STOP = re.compile(r"[；。！？：:;][”）]?$")
 SPLIT = 960
+NUMBERED_YEAR = re.compile(r"^([1-9]\d?(?:\.\d{1,2}){1,3})(?=20\d\d年)")
 
 
 @contextmanager
@@ -56,6 +57,29 @@ def recognize(page: pdf.Page, binary: Path) -> dict:
         return {"failure": type(e).__name__}
 
 
+def _raised_digit(spans: list) -> bool:
+    """Superscript flags can disappear at a PDF text block boundary.
+
+    Retain the original text and flag the whole baseline for inspection. Never
+    strip a suspected footnote to guess a value (it may be a decimal digit).
+    """
+    for _, _, _, _, text, flags in spans:
+        if re.search(r"[⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]", text) or (
+            flags & pdf.TEXT_FONT_SUPERSCRIPT and re.search(r"\d", text)
+        ):
+            return True
+    for left, right in zip(spans, spans[1:], strict=False):
+        y1, _, end, size1, first, _ = left
+        y2, start, _, size2, last, _ = right
+        if start - end > max(2, size1 / 2, size2 / 2):
+            continue
+        if not (compact(first)[-1].isdigit() or compact(last)[0].isdigit()):
+            continue
+        if abs(y1 - y2) > 1 or min(size1, size2) < 0.85 * max(size1, size2):
+            return True
+    return False
+
+
 def rows(text_page: pdf.TextPage, markers: list[int] | None = None) -> list:
     """MuPDF sometimes splits a financial row into a block per column."""
     blocks = text_page.extractDICT()["blocks"]
@@ -76,12 +100,10 @@ def rows(text_page: pdf.TextPage, markers: list[int] | None = None) -> list:
     output = []
     for group in groups:
         cells = []
-        if markers is not None and any(
-            flags & pdf.TEXT_FONT_SUPERSCRIPT and compact(text).isdigit()
-            for *_, text, flags in group
-        ):
+        ordered = sorted(group, key=lambda span: span[1])
+        if markers is not None and _raised_digit(ordered):
             markers.append(len(output) + 1)
-        for _, left, right, size, text, _ in sorted(group, key=lambda span: span[1]):
+        for _, left, right, size, text, _ in ordered:
             if cells and left - cells[-1][1] < max(2, size / 2):
                 cells[-1][1] = max(cells[-1][1], right)
                 cells[-1][2] += text
@@ -197,8 +219,8 @@ def parse(src: Source, raw: bytes, binary: Path | None, appendix_budget: int) ->
 def heading(text: str, bookmarks: dict[str, int]) -> int:
     if not 2 <= len(text) <= 60 or ".." in text or "……" in text or STOP.search(text):
         return 0
-    ordinal = re.match(r"^\d{1,2}(?:\.\d{1,2}){1,3}(?=[一-龥]|20\d\d年)", text)
-    if ordinal and "，" not in text:
+    ordinal = re.match(r"^[1-9]\d?(?:\.\d{1,2}){1,3}(?=[一-龥]|20\d\d年)", text)
+    if ordinal and not re.search(r"[，；%％]|百分点", text):
         return ordinal[0].count(".") + 1
     if text in bookmarks:
         return bookmarks[text]
@@ -284,7 +306,7 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
             if level:
                 # Preserve the native row. Separate a heading number from the
                 # following year in its display title, never as quoted prose.
-                display = re.sub(r"^(\d{1,2}(?:\.\d{1,2}){1,3})(?=20\d\d年)", r"\1 ", line)
+                display = NUMBERED_YEAR.sub(r"\1 ", line)
                 section = display[:150]
                 outline.append({"section": section, "page": n, "level": level})
             kind = "heading" if level else ("text" if single else "row")
@@ -299,7 +321,11 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 kind = "margin"
             elif in_notes:
                 kind = "footnote"
-            elif i in p.get("superscript_rows", []) or re.search(r"[。！？]\d{1,2}$", key):
+            elif not (level and NUMBERED_YEAR.match(key)) and (
+                i in p.get("superscript_rows", []) or re.search(r"[。！？]\d{1,2}$", key)
+            ):
+                # A numbered year heading is already non-quotable. A change in
+                # font size there cannot make the following prose a tail.
                 kind = "note_marker"
             if (
                 kind == "text"
@@ -329,6 +355,11 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 and not STOP.search(part["text"])
                 and (len(part["text"]) >= 12 or re.search(r"\d$", part["text"]))
             )
+            if kind == "note_marker":
+                # An inline note does not close the sentence. Sentence-final
+                # punctuation can precede or follow the physical marker.
+                tail = re.sub(r"[0-9⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]+$", "", compact(part["text"]))
+                unfinished = not STOP.search(tail)
             if unfinished:
                 part["incomplete"] = True
         if src.period.endswith(("Q1", "Q3")) and n <= 6:
@@ -348,6 +379,7 @@ def structure(src: Source, bookmarks: list, pages: list[dict]) -> tuple[list, li
                 part["kind"] not in ("text", "explanation")
                 or not 6 <= len(compact(part["text"])) <= 1200
                 or len(part["text"]) > 1200
+                or not re.search(r"[一-龥A-Za-z]", part["text"])
                 or re.match(
                     r"^(?:百万元|万元|亿元|元|个百分点)[，。、；：]", compact(part["text"])
                 )

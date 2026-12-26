@@ -301,7 +301,10 @@ def test_exchange_must_follow_market_computation(parsed, tmp_path, monkeypatch):
     assert not (tmp_path / "out" / "COMMIT").exists()
 
 
-@pytest.mark.parametrize("old_version", ["pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3"])
+@pytest.mark.parametrize(
+    "old_version",
+    ["pymupdf-1.28.2.layout2", "pymupdf-1.28.2.layout3", "pymupdf-1.28.2.layout4"],
+)
 def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_version):
     import gzip
 
@@ -322,3 +325,76 @@ def test_legacy_snapshot_for_locating_archived_sources(parsed, tmp_path, old_ver
         query(parsed, facts=True, **DOC)
     with pytest.raises(IntegrityError):
         export(parsed, tmp_path / "out", **DOC)
+
+
+@pytest.mark.parametrize(
+    "x,y,size",
+    [
+        (363.15, 300, 6),  # separate text block, unflagged superscript
+        (363.15, 300, 11),  # raised but not reduced
+        (363.15, 304, 6),  # reduced but same baseline
+        (363.15, 307, 7),  # subscript
+        (488.15, 300, 6),  # prior year
+    ],
+)
+def test_displaced_or_reduced_digit_must_not_extend_amount(index, tmp_path, x, y, size):
+    meta = json.loads(index.read_bytes())
+    path = Path(meta[0]["path"])
+    with pymupdf.open(path) as doc:
+        page = doc[0]
+        page.insert_text((x, y), "1", fontname="helv", fontsize=size)
+        page.insert_text((247.15, 188), "1", fontname="helv", fontsize=6)
+        doc.saveIncr()
+    meta[0]["pdf_sha256"] = digest(path.read_bytes())
+    index.write_bytes(encode(meta))
+    parsed = tmp_path / "parsed"
+    ingest(index, parsed, archive_authorized=True)
+    out = tmp_path / "out"
+    export(parsed, out, **DOC)
+    payload = json.loads((out / (DOCUMENT + ".json")).read_bytes())
+    metrics = {f["metric"] for f in payload["facts"]}
+    assert not {"revenue", "revenue_yoy", "gross_margin", "gross_margin_delta"} & metrics
+    assert {p["quality"] for p in payload["passages"] if "原材料" in p["text"]} == {
+        "insufficient"
+    }
+
+
+@pytest.mark.parametrize("separate", [True, False])
+@pytest.mark.parametrize("rise", [2, 3, 3.5, 4, 4.5, 5])
+@pytest.mark.parametrize(
+    "metric,comparison,x,y,amount",
+    [
+        ("revenue", 0, 330, 304, "120"),
+        ("revenue", 0, 330, 304, "120.00"),
+        ("revenue", 1, 455, 304, "100.00"),
+        ("cost", 0, 330, 332, "90.00"),
+        ("profit", 0, 330, 388, "15.00"),
+    ],
+)
+def test_marker_near_entire_or_fractional_amount(
+    index, tmp_path, metric, comparison, x, y, amount, rise, separate
+):
+    # Generate visual superscripts, with/without intervening unrelated text.
+    # A 5pt displacement falls outside the native row clustering threshold.
+    meta = json.loads(index.read_bytes())
+    path = Path(meta[0]["path"])
+    with pymupdf.open(path) as doc:
+        page = doc[0]
+        page.add_redact_annot((x, y - 11, x + 34, y + 1))
+        page.apply_redactions()
+        page.insert_text((x, y), amount, fontsize=11, fontname="helv")
+        if separate:
+            page.insert_text((64, 704), "appendix", fontsize=11, fontname="helv")
+        right = x + pymupdf.get_text_length(amount, fontsize=11, fontname="helv")
+        page.insert_text((right + 0.12, y - rise), "1", fontsize=6, fontname="helv")
+        doc.saveIncr()
+    meta[0]["pdf_sha256"] = digest(path.read_bytes())
+    index.write_bytes(encode(meta))
+    parsed = tmp_path / "parsed"
+    ingest(index, parsed, archive_authorized=True)
+    result = query(parsed, facts=True, **DOC)
+    pair = result["cells"].get(metric)
+    if rise < 4.75:
+        assert not pair
+    elif pair:
+        assert pair[comparison]["raw"] == amount
