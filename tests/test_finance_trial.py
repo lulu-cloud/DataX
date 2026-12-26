@@ -320,15 +320,117 @@ def test_replay_is_append_only_and_counts_missing_requests(monkeypatch, tmp_path
         replay.replay(tmp_path, network, tmp_path / "bad", 2023, [])
 
 
+def cn_history(dataset, rows, when="2024-06-29T17:00:00+00:00"):
+    series = archive.Series("cn", dataset, FAKE, "ok")
+    args = {"scode": FAKE[:6]}
+    endpoint = capture.CN_TABLES[dataset]
+    spec = {"url": capture.CN + endpoint, "params": args}
+    payload = dict(
+        code=200,
+        path="/" + endpoint,
+        params={"test": args},
+        data={"resultMsg": "success", "records": rows},
+    )
+    archive._cn(series, spec, payload, {"observed_at": when}, False, WINDOW)
+    return series.history()
+
+
 def test_future_event_excluded_with_utc_offset():
-    events = archive.Series("cn", "capital", FAKE, "ok")
-    events.extra = [{"VARYDATE": DAY}, {"VARYDATE": "2024-07-01"}]
-    events.metadata = {"observed_at": "2024-06-29T17:00:00+00:00"}
-    actual = replay.observed_days(events)
+    actual = cn_history("capital", [{"VARYDATE": day} for day in [DAY, DAY, "2024-07-01"]])
+    assert "per_period" not in actual
+    assert actual["received"] == {"count": 2, "first": DAY, "last": "2024-07-01"}
+    assert actual["events"] == {
+        "received": 3,
+        "on_or_before_observation": 2,
+        "after_observation": 1,
+    }
     assert actual["data_to"] == DAY
     assert actual["future_dates_excluded"] == [
-        {"date": "2024-07-01", "pointer": "/data/records/1"}
+        {"date": "2024-07-01", "pointer": "/data/records/2"}
     ]
+
+
+def test_holders_include_every_transmitted_quarter_and_profiles_have_no_periods():
+    rows = [{"ENDDATE": f"{year}-{md}"} for year in range(2019, 2024) for md in archive.REPORT]
+    history = cn_history("holders", rows)
+    assert history["received"] == {"count": 20, "first": "2019-03-31", "last": "2023-12-31"}
+    assert all(history["per_period"][md]["count"] == 5 for md in archive.REPORT)
+    for dataset in ["profile", "identity"]:
+        profile = cn_history(dataset, [{"SECCODE": FAKE[:6], "F002N": 1}])
+        assert (
+            profile["rows"] == 1 and "received" not in profile and "per_period" not in profile
+        )
+
+
+@pytest.mark.parametrize("dataset,rows", [("capital", [{}]), ("holders", [{"ENDDATE": None}])])
+def test_cn_records_without_dates_must_not_disappear(dataset, rows):
+    with pytest.raises(ValueError, match="missing CNINFO date"):
+        cn_history(dataset, rows)
+
+
+@pytest.mark.parametrize(
+    ("key", "metric", "title", "wrong"),
+    [
+        ("SGPMARGIN", "gross_margin", "毛利率", "主营业务毛利率"),
+        ("SNPMARGINCONMS", "net_margin", "销售净利率", "销售净利率（归母）"),
+    ],
+)
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_numeric_agreement_cannot_override_changed_ratio_title(
+    key, metric, title, wrong, duplicate
+):
+    field = dict(item_field=key, item_source="ysb", item_value="25.0", item_title=title)
+    records = [field, field.copy()] if duplicate else [field]
+    catalog = series("sina", "main", records)
+
+    def result():
+        value = fields.ratio(catalog, "sina", metric, DAY, False)
+        return compare.compare({"unit": "%", "value": "25"}, value)
+
+    assert result()["status"] == "equal"
+    records[-1]["item_title"] = wrong
+    assert result()["status"] == "metric_mismatch" and "delta" not in result()
+    records[-1].pop("item_title")
+    assert result()["status"] == "metric_mismatch"
+
+
+def test_sina_dates_on_parent_amounts_on_nested_cells():
+    spec = {
+        "url": capture.SINA,
+        "params": dict(paperCode="sh609999", source="lrb", type="0", page="1", num="1000"),
+    }
+    form = dict(
+        rCurrency="CNY",
+        rType="合并期末",
+        data_source="定期报告",
+        publish_date="20240715",
+        update_time=123,
+        data=[
+            dict(
+                item_field="BIZINCO", item_source="lrb", item_title="营业收入", item_value="500"
+            )
+        ],
+    )
+    data = {
+        "report_date": [{"date_value": "20240630", "date_type": 2}],
+        "report_list": {"20240630": form},
+    }
+    example = {"result": {"status": {"code": 0}, "data": data}}
+    s = archive.Series("sina", "income", FAKE, "ok")
+    archive._sina(s, spec, example, {}, WINDOW)
+    catalog = {
+        (name, ds): archive.Series(name, ds, FAKE, "not_attempted")
+        for name, group in archive.ORDERS.items()
+        for ds in group
+    }
+    catalog["sina", "income"] = s
+    result = {"timing": [], "extras": [], "business": []}
+    replay.supplemental(result, {"effective": DAY, "disclosed": "2024-07-15"}, catalog, False)
+    item = next(r for r in result["timing"] if r.get("notice_matches"))
+    assert item["pointer"] == "/result/data/report_list/20240630"
+    assert item["updated"] == form["update_time"]
+    linked = fields.measure(catalog, "sina", "revenue", DAY, False)
+    assert linked["pointers"] == [item["pointer"] + "/data/0/item_value"]
 
 
 def test_manual_annual_quarters_linked_to_current_report():

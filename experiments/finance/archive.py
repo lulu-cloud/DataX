@@ -7,6 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .capture import CN, CN_TABLES, EM, SDK, SHEETS, SINA, tag
 
@@ -76,14 +77,50 @@ class Series:
         self.rows[day] = row
 
     def history(self):
-        return {
-            "outcome": self.outcome,
-            "listed": dates(self.catalogue),
-            "received": dates(self.actual),
-            "per_period": {
+        result = {"outcome": self.outcome}
+        if self.source == "cn" and self.dataset in {
+            "profile",
+            "identity",
+            "capital",
+            "holders",
+        }:
+            result.update(self.metadata, rows=len(self.extra))
+            if self.dataset in {"profile", "identity"}:
+                return result
+            if self.metadata:
+                result.update(self.observed_days())
+        else:
+            result["listed"] = dates(self.catalogue)
+        result["received"] = dates(self.actual)
+        if self.dataset != "capital":
+            result["per_period"] = {
                 md: dates([d for d in self.actual if d.endswith(md)]) for md in REPORT
-            },
+            }
+        return result
+
+    def observed_days(self):
+        """Distinct dates and event rows differ when two changes take effect on one day."""
+        instant = datetime.fromisoformat(self.metadata["observed_at"])
+        require(instant.utcoffset() is not None, "observation needs a time zone")
+        observed = instant.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        reached, future = [], []
+        for i, day in enumerate(self.actual):
+            if date.fromisoformat(day) > observed:
+                future.append({"date": day, "pointer": f"/data/records/{i}"})
+            else:
+                reached.append(day)
+        result = {
+            "data_from": min(reached, default=None),
+            "data_to": max(reached, default=None),
+            "future_dates_excluded": future,
         }
+        if self.dataset == "capital":
+            result["events"] = {
+                "received": len(self.actual),
+                "on_or_before_observation": len(reached),
+                "after_observation": len(future),
+            }
+        return result
 
 
 def packet(root, key, request_log):
@@ -145,7 +182,7 @@ def _sina(series, spec, payload, wire, window):
                 day,
                 Row(
                     wire,
-                    f"/result/data/report_list/{key}/data",
+                    f"/result/data/report_list/{key}",
                     report["data"],
                     date.fromisoformat(report["publish_date"]).isoformat()
                     if report.get("publish_date")
@@ -186,6 +223,11 @@ def _cn(series, spec, payload, wire, bank, window):
     if ds not in {*SHEETS, "main"}:
         series.metadata = wire
         series.extra = records
+        date_key = {"holders": "ENDDATE", "capital": "VARYDATE"}.get(ds)
+        if date_key:
+            for obj in records:
+                require(isinstance(obj.get(date_key), str), "missing CNINFO date")
+                series.actual.append(date.fromisoformat(obj[date_key]).isoformat())
         return
     require(len(records) == 1, "ambiguous CNINFO data")
     for selection, md in QUARTERS.items():
@@ -333,8 +375,9 @@ def read_series(root: Path, symbol: str, bank: bool, year: int, requests, calls)
                 size = len(series.actual) if series.actual else len(series.extra)
                 if supplier == "sina" and ds == "main":
                     size = len(series.catalogue)
-                require(
-                    call["rows"] == size or (supplier == "cn" and size and call["rows"] == 1),
-                    "row count differs",
-                )
+                if supplier == "cn" and ds in {*SHEETS, "main"}:
+                    # One envelope contains all years. Profiles and event streams count rows.
+                    require(size > 0, "empty CNINFO fiscal panel")
+                    size = 1
+                require(call["rows"] == size, "row count differs")
     return catalog

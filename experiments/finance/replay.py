@@ -2,10 +2,8 @@
 
 import argparse
 import json
-from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from datax.reports.snapshot import commit, create, load, manifest
 
@@ -31,36 +29,10 @@ def serialize(obj):
     )
 
 
-def observed_days(series):
-    """Record transmitted and still-future event dates separately. No effective-time claim."""
-    if not series.metadata:
-        return {}
-    instant = datetime.fromisoformat(series.metadata["observed_at"])
-    observed = instant.astimezone(ZoneInfo("Asia/Shanghai")).date()
-    dates, future = [], []
-    for i, row in enumerate(series.extra):
-        day = row.get("ENDDATE") or row.get("VARYDATE")
-        if day is None:
-            continue
-        if date.fromisoformat(day) > observed:
-            future.append({"date": day, "pointer": f"/data/records/{i}"})
-        else:
-            dates.append(day)
-    return {
-        **series.metadata,
-        "data_from": min(dates, default=None),
-        "data_to": max(dates, default=None),
-        "future_dates_excluded": future,
-    }
-
-
 def firm(connections, symbol, bank, reports):
     audit = {}
     for provider, datasets in ORDERS.items():
         audit[provider] = {ds: connections[provider, ds].history() for ds in datasets}
-    for ds in ("holders", "capital", "profile", "identity"):
-        series = connections["cn", ds]
-        audit["cn"][ds].update(rows=len(series.extra), **observed_days(series))
     profile = connections["cn", "identity"].extra
     if profile:
         require(

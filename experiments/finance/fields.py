@@ -43,6 +43,8 @@ EXTRA = {
     # Dataset, scope, unit, identifiers in EM, Sina and CNINFO order.
     "roe_weighted": ("main", "any", "%", "ROEJQ", "ROEWEIGHTED", "F067N"),
     "roa_label": ("main", "any", "%", "ZZCJLL", "ROA", "F016N"),
+    "sina_np_avg_assets": ("main", "any", "%", None, "NPTOAVGTA", None),
+    "sina_np_incl_minority_avg_assets": ("main", "any", "%", None, "NPCONMSTOAVGTA", None),
     "debt_asset_ratio": ("main", "any", "%", "ZCFZL", "ASSLIABRT", "F041N"),
     "inventory_turnover": ("main", "company", "次", "CHZZL", "INVTURNRT", "F023N"),
     "ar_turnover": ("main", "company", "次", "YSZKZZL", "ACCRECGTURNRT", "F022N"),
@@ -95,6 +97,16 @@ EXTRA = {
 }
 
 
+SINA_INDICATORS = {
+    "NPCUT": "扣非净利润",
+    "SGPMARGIN": "毛利率",
+    "SNPMARGINCONMS": "销售净利率",
+    "OPNCFTONP": "经营活动净现金/归属母公司的净利润",
+    "NPTOAVGTA": "总资产净利率_平均",
+    "NPCONMSTOAVGTA": "总资产净利率_平均(含少数股东损益)",
+}
+
+
 def applicable(metric, bank):
     if not bank:
         return metric != "net_interest_income"
@@ -125,11 +137,11 @@ def field(series, day, name, unit, *, title=None, yoy=False):
         attr = "item_tongbi" if yoy else "item_value"
         for i, obj in enumerate(row.fields):
             if obj["item_field"] == name:
-                labels.append(obj["item_title"])
+                labels.append(obj.get("item_title"))
                 sheets.append(obj.get("item_source"))
                 if attr in obj:
                     cells.append(obj[attr])
-                    pointers.append(f"{row.pointer}/{i}/{attr}")
+                    pointers.append(f"{row.pointer}/data/{i}/{attr}")
     elif isinstance(row.fields, list):
         for i, obj in enumerate(row.fields):
             if obj["index"].strip() == name and day[:4] in obj:
@@ -146,7 +158,8 @@ def field(series, day, name, unit, *, title=None, yoy=False):
         origin = SINA_TABLE[series.dataset]
         if series.dataset != "main" and any(s != origin for s in sheets):
             return record | {"issue": "metric_mismatch"}
-        if name in {"NPCUT", "SGPMARGIN", "SNPMARGINCONMS", "OPNCFTONP"}:
+        if name in SINA_INDICATORS:
+            title = SINA_INDICATORS[name]
             if any(s != "ysb" for s in sheets):
                 return record | {"issue": "metric_mismatch"}
     if title and any(c != title for c in labels):
